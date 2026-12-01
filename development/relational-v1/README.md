@@ -32,9 +32,9 @@ Financeiro usa centavos inteiros, registros de pagamento append-only, idempotenc
 
 ## Validação local concluída
 
-Executado em Python 3.13 + SQLite local, sem dados reais: `python3 -m unittest -v` — **13 testes aprovados** para FKs, centavos, unicidade, imutabilidade, não gerar pagamento ao alterar vencimento, alocação acima do limite, estorno limitado, atomicidade transacional local, preservação de campos legados, IDs estáveis e backup sintético cifrado/recuperado.
+Executado em Python 3.13 + SQLite local, sem dados reais: `python3 -m unittest -v` — **13 testes aprovados** para FKs, centavos, unicidade, imutabilidade, não gerar pagamento ao alterar vencimento, alocação acima do limite, estorno limitado com reabertura do saldo, atomicidade transacional local, preservação de campos legados, IDs estáveis e backup/migração sintéticos cifrados e recuperados.
 
-A sintaxe JS foi verificada por parser Tree-sitter local: sucesso nos arquivos `worker.js` e `auth-client.js`. Não foi executado Workers runtime, teste E2E API, integração D1 remota, benchmark real, cifra em navegador real, teste de autenticação completo nem deploy. O workflow CI em branch deverá executar `node --check` e repetir testes, mas não há execução de CI reportada como aprovada ainda.
+A sintaxe JS foi verificada por parser Tree-sitter local e por `node --check` no GitHub Actions. O workflow da branch concluiu **success** (run 46685759073). Não foi executado Workers runtime, teste E2E API, integração D1 remota, benchmark real, cifra em navegador real, teste de autenticação completo nem deploy.
 
 ## Migração e backup — não prontos para corte
 
