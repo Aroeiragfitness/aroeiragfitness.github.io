@@ -89,7 +89,7 @@ assert.equal((await DB.prepare('SELECT COUNT(*) AS n FROM payments').first()).n,
 const paymentWithChangedBody=await call('/api/payments',{method:'POST',token:auth.token,headers:{'Idempotency-Key':idem},body:{...payBody,amountCents:8000}});
 assert.equal(paymentWithChangedBody.status,409);report.tests.push('payment idempotency, duplicate prevention and key-reuse conflict');
 const allocation=await json(await call(`/api/payments/${payment.id}/allocations`,{method:'POST',token:auth.token,headers:{'Idempotency-Key':'allocation-e2e-key-00001'},body:{chargeId:charge.id,amountCents:6990}}));
-assert.ok(allocation.id);assert.equal((await DB.prepare('SELECT calculated_status FROM v_monthly_charge_balance WHERE id=?1').bind(charge.id).first()).calculated_status,'paid');
+if(!allocation.id)console.error('initial allocation API response',allocation,globalThis.__lastDbError);assert.ok(allocation.id);assert.equal((await DB.prepare('SELECT calculated_status FROM v_monthly_charge_balance WHERE id=?1').bind(charge.id).first()).calculated_status,'paid');
 const reverse=await json(await call(`/api/payments/${payment.id}/reversals`,{method:'POST',token:auth.token,headers:{'Idempotency-Key':'reversal-e2e-key-000001'},body:{amountCents:2000,reason:'synthetic test',allocations:[{allocationId:allocation.id,amountCents:2000}]}}));
 assert.ok(reverse.id);
 const chargeBalance=await DB.prepare('SELECT allocated_cents,balance_cents,calculated_status FROM v_monthly_charge_balance WHERE id=?1').bind(charge.id).first();
