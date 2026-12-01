@@ -32,7 +32,7 @@ function validate(n){
   if(n.findings.some(x=>!x||!['info','review','blocking'].includes(x.severity)||typeof x.code!=='string'||typeof x.source_path!=='string'))throw new Error('INVALID_FINDINGS');
   const s=n.summary;if(Number(s.source_students)!==n.students.length||Number(s.valid_payments)!==n.payments.length||Number(s.assessments)!==n.assessments.length||Number(s.valid_payment_cents)!==n.payments.reduce((t,p)=>t+p.amount_cents,0))throw new Error('MIGRATION_TOTAL_MISMATCH');
 }
-const jsonRows=(rows,shape)=>JSON.stringify(rows.map(x=>shape(x)));
+const jsonRows=(rows,shape=x=>x)=>JSON.stringify(rows.map(x=>shape(x)));
 function nowIso(){return new Date().toISOString();}
 export async function importEncryptedMigrationBundle(db,box,env,actor){
   if(!actor||actor.role!=='owner'||!actor.admin_id)throw new Error('OWNER_REQUIRED');

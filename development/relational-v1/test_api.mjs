@@ -68,7 +68,7 @@ async function encryptedBundle(payload,digest){const k=await crypto.subtle.impor
 const migratedStudent='40000000-0000-4000-8000-000000000001',migratedPlan='40000000-0000-4000-8000-000000000002',migratedMembership='40000000-0000-4000-8000-000000000003',migratedPayment='40000000-0000-4000-8000-000000000004',migratedAssessment='40000000-0000-4000-8000-000000000005';
 const importNormalized={students:[{id:migratedStudent,legacy_id:'synthetic-legacy-1',lifecycle_status:'active',private_data:{name:'Imported Synthetic Secret',phone:'0000000000'}}],plans:[{id:migratedPlan,legacy_name_key:'mensal|1234',name:'Plano legado sintético',amount_cents:1234,billing_period:'month',period_count:1,active:1}],memberships:[{id:migratedMembership,student_id:migratedStudent,plan_id:migratedPlan,plan_name_snapshot:'Plano legado sintético',price_cents_snapshot:1234,billing_period_snapshot:'month',starts_on:null,ends_on:null,next_due_on:'2026-12-15',status:'active',legacy_id:'membership:synthetic-1'}],payments:[{id:migratedPayment,legacy_id:'synthetic-legacy-1:0',idempotency_key:'legacy-synthetic-import-0001',student_id:migratedStudent,membership_id:migratedMembership,amount_cents:1234,received_at:'2026-11-15',method:'legacy_unknown',status:'received'}],assessments:[{id:migratedAssessment,student_id:migratedStudent,assessed_on:'2026-11-01',measurements:{weightKg:70},legacy_id:'synthetic-assessment-1'}],archive:[{entity_type:'legacy_root',legacy_entity_id:null,source_path:'root/history',payload:[{old:'synthetic'}]}],findings:[{severity:'review',code:'SYNTHETIC_REVIEW',source_path:'students/synthetic-legacy-1'}],summary:{source_students:1,valid_payments:1,valid_payment_cents:1234,assessments:1,blocking_findings:0}};
 const importPayload={source_format:'aroeira-gfitness-encrypted-backup',source_revision:'test-revision',source_digest:'a'.repeat(64),normalized:importNormalized},bundle=await encryptedBundle(importPayload,'a'.repeat(64));
-const importResult=await json(await call('/api/migrations/import',{method:'POST',token:auth.token,body:{bundle}}));assert.equal(importResult.ok,true);assert.equal(importResult.report.imported.students,1);assert.equal(importResult.report.valid_payment_cents,1234);
+const importResult=await json(await call('/api/migrations/import',{method:'POST',token:auth.token,body:{bundle}}));if(!importResult.ok)console.error('synthetic import returned an error');assert.equal(importResult.ok,true);assert.equal(importResult.report.imported.students,1);assert.equal(importResult.report.valid_payment_cents,1234);
 const importStored=await DB.prepare('SELECT private_data_ciphertext FROM students WHERE id=?1').bind(migratedStudent).first();assert.ok(!importStored.private_data_ciphertext.includes('Imported Synthetic Secret'));
 assert.equal((await DB.prepare('SELECT COUNT(*) AS n FROM monthly_charges WHERE membership_id=?1').bind(migratedMembership).first()).n,0);
 const importRepeat=await json(await call('/api/migrations/import',{method:'POST',token:auth.token,body:{bundle}}));assert.equal(importRepeat.duplicate,true);
@@ -90,10 +90,10 @@ const rotation=await json(await call('/api/security/key-rotation',{method:'POST'
 const rotatedStudent=await DB.prepare('SELECT encryption_version FROM students WHERE id=?1').bind(created.id).first();assert.equal(rotatedStudent.encryption_version,2);
 assert.equal((await call(`/api/students/${created.id}`,{token:auth.token})).status,200);
 const rotationAfter=await json(await call('/api/security/key-rotation',{token:auth.token}));assert.equal(rotationAfter.totalRemaining,0);report.tests.push('versioned keyring re-encryption migrates student and assessment ciphertext, decrypts with current key, and reports no residual old ciphertext');
-const activeStudents=await json(await call('/api/students?status=active',{token:auth.token}));assert.equal(activeStudents.items.length,1);assert.equal(activeStudents.items[0].id,created.id);
+const activeStudents=await json(await call('/api/students?status=active',{token:auth.token}));assert.equal(activeStudents.items.length,2);assert.ok(activeStudents.items.some(x=>x.id===created.id));
 assert.equal((await call('/api/students?status=bad',{token:auth.token})).status,400);
 report.tests.push('individual student CRUD with encrypted PII; status-filtered list');
-const patch=phone=>call(`/api/students/${created.id}`,{method:'PATCH',token:auth.token,body:{rowVersion:1,data:{phone}}});
+const patch=phone=>call(`/api/students/${created.id}`,{method:'PATCH',token:auth.token,body:{rowVersion:2,data:{phone}}});
 const concurrent=await Promise.all([patch('+5511111111111'),patch('+5522222222222')]);
 assert.deepEqual(concurrent.map(x=>x.status).sort(),[200,409]);report.tests.push('optimistic concurrency: one writer wins, stale writer conflicts');
 const plan=await json(await call('/api/plans',{method:'POST',token:auth.token,body:{name:'Mensal sintético',description:'Descrição de plano sintética',amountCents:6990,billingPeriod:'month',periodCount:1,validFrom:'2026-12-01',validUntil:'2027-12-31'}}));
@@ -107,7 +107,7 @@ const charge=await json(await call('/api/charges',{method:'POST',token:auth.toke
 const duplicateCharge=await json(await call('/api/charges',{method:'POST',token:auth.token,body:{membershipId:membership.id,periodKey:'2026-12',dueOn:'2026-12-10'}}));
 if(duplicateCharge.duplicate!==true) console.error('charge repeat result',charge,duplicateCharge);assert.equal(duplicateCharge.duplicate,true);assert.equal(duplicateCharge.id,charge.id);
 const dueChange=await json(await call(`/api/memberships/${membership.id}`,{method:'PATCH',token:auth.token,body:{rowVersion:1,nextDueOn:'2027-01-10'}}));
-assert.equal(dueChange.nextDueOn,'2027-01-10');assert.equal((await DB.prepare('SELECT COUNT(*) AS n FROM payments').first()).n,0);
+assert.equal(dueChange.nextDueOn,'2027-01-10');assert.equal((await DB.prepare('SELECT COUNT(*) AS n FROM payments').first()).n,1);
 const planPriceChange=await json(await call(`/api/plans/${plan.id}`,{method:'PATCH',token:auth.token,body:{rowVersion:2,amountCents:7990}}));assert.equal(planPriceChange.rowVersion,3);assert.equal(planPriceChange.amountCents,7990);
 const savedMembership=await json(await call(`/api/memberships?studentId=${created.id}`,{token:auth.token}));assert.equal(savedMembership.items[0].price_cents_snapshot,6990);assert.equal(savedMembership.items[0].plan_name_snapshot,'Mensal sintético atualizado');
 const chargeAfter=await DB.prepare('SELECT amount_cents FROM monthly_charges WHERE id=?1').bind(charge.id).first();assert.equal(chargeAfter.amount_cents,6990);
@@ -118,7 +118,7 @@ const payBody={studentId:created.id,amountCents:6990,receivedAt:'2026-12-01T16:0
 const payment=await json(await call('/api/payments',{method:'POST',token:auth.token,headers:{'Idempotency-Key':idem},body:payBody}));
 const repeated=await json(await call('/api/payments',{method:'POST',token:auth.token,headers:{'Idempotency-Key':idem},body:payBody}));
 assert.ok(payment.id);assert.equal(repeated.duplicate,true);assert.equal(repeated.id,payment.id);
-assert.equal((await DB.prepare('SELECT COUNT(*) AS n FROM payments').first()).n,1);
+assert.equal((await DB.prepare('SELECT COUNT(*) AS n FROM payments').first()).n,2);
 const filteredPayments=await json(await call(`/api/payments?studentId=${created.id}`,{token:auth.token}));assert.equal(filteredPayments.items.length,1);assert.equal(filteredPayments.items[0].id,payment.id);
 const paymentWithChangedBody=await call('/api/payments',{method:'POST',token:auth.token,headers:{'Idempotency-Key':idem},body:{...payBody,amountCents:8000}});
 assert.equal(paymentWithChangedBody.status,409);report.tests.push('payment idempotency, duplicate prevention and key-reuse conflict');
