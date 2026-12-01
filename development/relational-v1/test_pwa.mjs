@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import vm from 'node:vm';
 const sw=await readFile(new URL('./admin/sw.js',import.meta.url),'utf8');
+const shellSource=sw.match(/const SHELL=\[([^\]]*)\]/)?.[1]||'';const shellItems=[...shellSource.matchAll(/'([^']+)'/g)].map(x=>x[1]);assert.ok(shellItems.length>0,'static shell precache list exists');assert.equal(new Set(shellItems).size,shellItems.length,'precache list must not contain duplicate cache keys, which aborts Service Worker installation');
 const store=new Map();const removed=[];let claimed=0,skipped=0;
 const basic=text=>({ok:true,type:'basic',clone(){return basic(text)},async text(){return text}});
 const cache={addAll:async items=>{for(const x of items)store.set(new URL(x,'https://gym.test/admin/').href,basic(`asset:${x}`))},put:async(req,res)=>store.set(typeof req==='string'?new URL(req,'https://gym.test/').href:req.url,res),match:async req=>store.get(typeof req==='string'?new URL(req,'https://gym.test/admin/').href:req.url)||null};
