@@ -15,7 +15,7 @@
   },
   "devDependencies": {
     "miniflare": "4.20260730.0",
-    "playwright": "1.52.0",
+    "playwright": "1.65.1",
     "wrangler": "4.170.0"
   }
 }
