@@ -5,7 +5,7 @@ import { bootstrapOwner, loginWithChallenge } from './auth-client.js';
 
 const schema=await readFile(new URL('./schema.sql',import.meta.url),'utf8');
 const env={ALLOWED_ORIGIN:'http://localhost:8788',APP_DATA_KEY:Buffer.alloc(32,7).toString('base64'),AUDIT_HMAC_KEY:Buffer.alloc(32,8).toString('base64'),RATE_LIMIT_PEPPER:Buffer.alloc(32,9).toString('base64'),AUTH_BOOTSTRAP_SECRET:'local-only-runtime-bootstrap-secret'};
-const mf=new Miniflare({modules:true,scriptPath:new URL('./worker.js',import.meta.url).pathname,compatibilityDate:'2026-11-01',d1Databases:{DB:'aroeira-relational-runtime-test'},bindings:env});
+const mf=new Miniflare({modules:true,modulesRules:[{type:'ESModule',include:['**/*.js']}],scriptPath:new URL('./worker.js',import.meta.url).pathname,compatibilityDate:'2026-11-01',d1Databases:{DB:'aroeira-relational-runtime-test'},bindings:env});
 const base='http://localhost:8788';
 try{
   const db=await mf.getD1Database('DB');await db.exec(schema);
