@@ -2,7 +2,7 @@
 # The database_id is intentionally a local-only placeholder; no remote dev D1 was created.
 name = "aroeira-gfitness-relational-lab"
 main = "worker.js"
-compatibility_date = "2026-11-01"
+compatibility_date = "2026-08-06"
 workers_dev = false
 
 [[d1_databases]]

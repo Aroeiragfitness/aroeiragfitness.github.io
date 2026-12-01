@@ -1,6 +1,6 @@
 # Aroeira G Fitness — fundação relacional isolada (draft)
 
-**Este diretório é desenvolvimento isolado. Não está publicado, não foi implantado como Worker e não tem binding a um D1 remoto.** O arquivo `wrangler.toml` tem `workers_dev = false` e UUID fictício apenas para uso local. Não execute `wrangler deploy`, `wrangler d1 execute --remote` ou `wrangler d1 migrations apply` com este diretório.
+**Este diretório é desenvolvimento isolado. Não está publicado, não foi implantado como Worker e não tem binding a um D1 remoto.** O arquivo `wrangler.toml` tem `workers_dev = false`, UUID fictício e data de compatibilidade suportada pelo runtime fixada em 2026-08-06 apenas para uso local. Não execute `wrangler deploy`, `wrangler d1 execute --remote` ou `wrangler d1 migrations apply` com este diretório.
 
 ## Estado e guardrails
 
