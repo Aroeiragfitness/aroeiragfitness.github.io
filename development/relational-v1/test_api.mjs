@@ -70,6 +70,9 @@ const cipher=await DB.prepare('SELECT private_data_ciphertext,private_data_iv FR
 assert.ok(!cipher.private_data_ciphertext.includes('SYNTHETIC-ONLY'));
 assert.ok(!cipher.private_data_ciphertext.includes('synthetic@example.invalid'));
 assert.equal((await call(`/api/students/${created.id}`,{token:auth.token})).status,200);
+const assessment=await json(await call('/api/physical-assessments',{method:'POST',token:auth.token,body:{studentId:created.id,assessedOn:'2026-12-01',measurements:{weightKg:71.5,waistCm:82},notes:'synthetic private note'}}));
+const assessmentStored=await DB.prepare('SELECT measurements_ciphertext,notes_ciphertext FROM physical_assessments WHERE id=?1').bind(assessment.id).first();assert.ok(!assessmentStored.measurements_ciphertext.includes('71.5'));assert.ok(!assessmentStored.notes_ciphertext.includes('synthetic private note'));
+const assessmentList=await json(await call(`/api/physical-assessments?studentId=${created.id}`,{token:auth.token}));assert.equal(assessmentList.items[0].measurements.weightKg,71.5);assert.equal(assessmentList.items[0].notes,'synthetic private note');report.tests.push('physical-assessment measurements and notes encrypted at rest and readable in authenticated history');
 const activeStudents=await json(await call('/api/students?status=active',{token:auth.token}));assert.equal(activeStudents.items.length,1);assert.equal(activeStudents.items[0].id,created.id);
 assert.equal((await call('/api/students?status=bad',{token:auth.token})).status,400);
 report.tests.push('individual student CRUD with encrypted PII; status-filtered list');
@@ -102,6 +105,7 @@ assert.equal((await DB.prepare('SELECT COUNT(*) AS n FROM payments').first()).n,
 const filteredPayments=await json(await call(`/api/payments?studentId=${created.id}`,{token:auth.token}));assert.equal(filteredPayments.items.length,1);assert.equal(filteredPayments.items[0].id,payment.id);
 const paymentWithChangedBody=await call('/api/payments',{method:'POST',token:auth.token,headers:{'Idempotency-Key':idem},body:{...payBody,amountCents:8000}});
 assert.equal(paymentWithChangedBody.status,409);report.tests.push('payment idempotency, duplicate prevention and key-reuse conflict');
+const dashboard=await json(await call('/api/dashboard/summary?asOf=2026-12-01',{token:auth.token}));assert.equal(dashboard.received.monthCents,6990);assert.equal(dashboard.overdue.count,0);assert.equal(dashboard.outstanding.open.balanceCents,6990);assert.match(dashboard.note,/No charge is inferred/);assert.equal((await call('/api/dashboard/summary?asOf=bad',{token:auth.token})).status,400);report.tests.push('dashboard distinguishes explicitly recorded charges from overdue and reports net receipts');
 const allocation=await json(await call(`/api/payments/${payment.id}/allocations`,{method:'POST',token:auth.token,headers:{'Idempotency-Key':'allocation-e2e-key-00001'},body:{chargeId:charge.id,amountCents:6990}}));
 assert.ok(allocation.id);assert.equal((await DB.prepare('SELECT calculated_status FROM v_monthly_charge_balance WHERE id=?1').bind(charge.id).first()).calculated_status,'paid');
 const reverse=await json(await call(`/api/payments/${payment.id}/reversals`,{method:'POST',token:auth.token,headers:{'Idempotency-Key':'reversal-e2e-key-000001'},body:{amountCents:2000,reason:'synthetic test',allocations:[{allocationId:allocation.id,amountCents:2000}]}}));

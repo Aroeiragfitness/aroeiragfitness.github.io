@@ -181,6 +181,18 @@ async function route(req, env) {
   const actor = await requireActor(req, env);
   if (!actor) return json({ error: 'UNAUTHORIZED' }, 401, origin, env);
   if (req.method === 'GET' && path === '/api/me') return json({ user: { id: actor.admin_id, username: actor.username, role: actor.role } }, 200, origin, env);
+  if(req.method==='GET'&&path==='/api/dashboard/summary'){
+    const asOf=String(url.searchParams.get('asOf')||nowIso().slice(0,10));if(!validDate(asOf))return json({error:'INVALID_AS_OF_DATE'},400,origin,env);
+    const day=new Date(`${asOf}T00:00:00.000Z`),monthStart=`${asOf.slice(0,7)}-01`;day.setUTCMonth(day.getUTCMonth()+1,1);const nextMonth=day.toISOString().slice(0,10),yearStart=`${asOf.slice(0,4)}-01-01`,nextYear=`${Number(asOf.slice(0,4))+1}-01-01`,weekEnd=new Date(`${asOf}T00:00:00.000Z`);weekEnd.setUTCDate(weekEnd.getUTCDate()+8);const upcomingEnd=weekEnd.toISOString().slice(0,10);
+    const students=await env.DB.prepare("SELECT lifecycle_status AS status,COUNT(*) AS count FROM students GROUP BY lifecycle_status").all();
+    const balances=await env.DB.prepare(`SELECT calculated_status AS status,COUNT(*) AS count,COALESCE(SUM(balance_cents),0) AS balance_cents FROM v_monthly_charge_balance WHERE balance_cents>0 AND calculated_status!='void' GROUP BY calculated_status`).all();
+    const overdue=await env.DB.prepare(`SELECT COUNT(*) AS count,COALESCE(SUM(balance_cents),0) AS balance_cents FROM v_monthly_charge_balance WHERE balance_cents>0 AND calculated_status!='void' AND due_on<?1`).bind(asOf).first();
+    const upcoming=await env.DB.prepare(`SELECT COUNT(*) AS count,COALESCE(SUM(balance_cents),0) AS balance_cents FROM v_monthly_charge_balance WHERE balance_cents>0 AND calculated_status!='void' AND due_on>=?1 AND due_on<?2`).bind(asOf,upcomingEnd).first();
+    const revenue=await env.DB.prepare(`SELECT COALESCE(SUM(CASE WHEN (CASE WHEN length(received_at)=10 THEN date(received_at) ELSE date(received_at,'-3 hours') END)>=?1 AND (CASE WHEN length(received_at)=10 THEN date(received_at) ELSE date(received_at,'-3 hours') END)<?2 THEN net_received_cents ELSE 0 END),0) AS month_cents,
+      COALESCE(SUM(CASE WHEN (CASE WHEN length(received_at)=10 THEN date(received_at) ELSE date(received_at,'-3 hours') END)>=?3 AND (CASE WHEN length(received_at)=10 THEN date(received_at) ELSE date(received_at,'-3 hours') END)<?4 THEN net_received_cents ELSE 0 END),0) AS year_cents
+      FROM v_payment_net_received`).bind(monthStart,nextMonth,yearStart,nextYear).first();
+    return json({asOf,timezone:'America/Sao_Paulo',students:Object.fromEntries(students.results.map(x=>[x.status,Number(x.count)])),outstanding:Object.fromEntries(balances.results.map(x=>[x.status,{count:Number(x.count),balanceCents:Number(x.balance_cents)}])),overdue:{count:Number(overdue.count),balanceCents:Number(overdue.balance_cents)},upcoming7Days:{count:Number(upcoming.count),balanceCents:Number(upcoming.balance_cents)},received:{monthCents:Number(revenue.month_cents),yearCents:Number(revenue.year_cents)},note:'Finance status is derived only from explicitly recorded charges and net receipts. No charge is inferred from a past due date.'},200,origin,env);
+  }
 
   if (path === '/api/physical-assessments' && req.method === 'GET') {
     const studentId = String(url.searchParams.get('studentId') || '');
@@ -188,8 +200,11 @@ async function route(req, env) {
     const { results } = await env.DB.prepare(`SELECT id,student_id,assessed_on,measurements_ciphertext,measurements_iv,encryption_version,notes_ciphertext,created_at,legacy_id
       FROM physical_assessments WHERE (?1='' OR student_id=?1) ORDER BY assessed_on DESC LIMIT ?2`).bind(studentId,limit).all();
     const items=[];
-    for (const r of results) items.push({id:r.id,studentId:r.student_id,assessedOn:r.assessed_on,
-      measurements:await decryptJson(r.measurements_ciphertext,r.measurements_iv,r.id,env),createdAt:r.created_at,legacyId:r.legacy_id});
+    for (const r of results) {
+      const measurements=await decryptJson(r.measurements_ciphertext,r.measurements_iv,r.id,env);
+      let notes='';if(r.notes_ciphertext){const box=JSON.parse(r.notes_ciphertext);notes=(await decryptJson(box.ciphertext,box.iv,`${r.id}:notes`,env)).notes||'';}
+      items.push({id:r.id,studentId:r.student_id,assessedOn:r.assessed_on,measurements,notes,createdAt:r.created_at,legacyId:r.legacy_id});
+    }
     return json({items},200,origin,env);
   }
   if (path === '/api/physical-assessments' && req.method === 'POST') {
