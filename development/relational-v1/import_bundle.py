@@ -55,7 +55,7 @@ def _validate(payload,admin_id):
     if any(not isinstance(x,str) or not x for x in source_paths) or len(source_paths)!=len(set(source_paths)): raise ValueError('invalid or duplicate archive paths')
     if any(not isinstance(x,dict) or x.get('severity') not in {'info','review','blocking'} or not isinstance(x.get('code'),str) or not isinstance(x.get('source_path'),str) for x in n['findings']): raise ValueError('invalid migration finding')
     summary=n['summary']
-    if int(summary.get('source_students',-1))!=len(n['students']) or int(summary.get('valid_payments',-1))!=len(n['payments']) or int(summary.get('assessments',-1))!=len(n['assessments']): raise ValueError('bundle counts do not match rows')
+    if int(summary.get('source_students',-1))!=len(n['students']) or int(summary.get('plans',-1))!=len(n['plans']) or int(summary.get('memberships',-1))!=len(n['memberships']) or int(summary.get('valid_payments',-1))!=len(n['payments']) or int(summary.get('assessments',-1))!=len(n['assessments']): raise ValueError('bundle counts do not match rows')
     if int(summary.get('valid_payment_cents',-1))!=sum(int(x['amount_cents']) for x in n['payments']): raise ValueError('payment total does not match rows')
 
 def import_bundle(database,bundle_path,app_key_b64,admin_id):

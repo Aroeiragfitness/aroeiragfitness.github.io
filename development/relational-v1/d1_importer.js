@@ -30,7 +30,7 @@ function validate(n){
   for(const x of n.assessments)if(!sets.students.has(x.student_id)||typeof x.assessed_on!=='string'||!x.measurements||typeof x.measurements!=='object')throw new Error('INVALID_ASSESSMENT');
   const paths=n.archive.map(x=>x?.source_path);if(paths.some(x=>typeof x!=='string'||!x)||new Set(paths).size!==paths.length)throw new Error('INVALID_ARCHIVE_PATHS');
   if(n.findings.some(x=>!x||!['info','review','blocking'].includes(x.severity)||typeof x.code!=='string'||typeof x.source_path!=='string'))throw new Error('INVALID_FINDINGS');
-  const s=n.summary;if(Number(s.source_students)!==n.students.length||Number(s.valid_payments)!==n.payments.length||Number(s.assessments)!==n.assessments.length||Number(s.valid_payment_cents)!==n.payments.reduce((t,p)=>t+p.amount_cents,0))throw new Error('MIGRATION_TOTAL_MISMATCH');
+  const s=n.summary;if(Number(s.source_students)!==n.students.length||Number(s.plans)!==n.plans.length||Number(s.memberships)!==n.memberships.length||Number(s.valid_payments)!==n.payments.length||Number(s.assessments)!==n.assessments.length||Number(s.valid_payment_cents)!==n.payments.reduce((t,p)=>t+p.amount_cents,0))throw new Error('MIGRATION_TOTAL_MISMATCH');
 }
 const jsonRows=(rows,shape=x=>x)=>JSON.stringify(rows.map(x=>shape(x)));
 function nowIso(){return new Date().toISOString();}

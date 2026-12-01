@@ -315,6 +315,22 @@ async function route(req, env) {
     const {results}=await env.DB.prepare('SELECT severity,finding_code,COUNT(*) AS count FROM migration_findings WHERE migration_run_id=?1 GROUP BY severity,finding_code ORDER BY severity,finding_code').bind(run.id).all();
     return json({id:run.id,sourceFormat:run.source_format,sourceRevision:run.source_revision,sourceDigest:run.source_digest,status:run.status,startedAt:run.started_at,finishedAt:run.finished_at,report:JSON.parse(run.report_json||'{}'),findings:results.map(x=>({severity:x.severity,code:x.finding_code,count:Number(x.count)}))},200,origin,env);
   }
+  const migrationReconMatch=path.match(/^\/api\/migrations\/([0-9a-f-]{36})\/reconciliation$/i);
+  if(migrationReconMatch&&req.method==='GET'){
+    if(actor.role!=='owner')return json({error:'FORBIDDEN'},403,origin,env);
+    const runId=migrationReconMatch[1],run=await env.DB.prepare('SELECT id,status,source_digest FROM migration_runs WHERE id=?1').bind(runId).first();if(!run)return json({error:'NOT_FOUND'},404,origin,env);
+    const {results:manifest}=await env.DB.prepare('SELECT entity_type,expected_ids_json,expected_count,expected_cents FROM migration_verification WHERE migration_run_id=?1 ORDER BY entity_type').bind(runId).all();
+    const tables={students:'students',plans:'plans',memberships:'memberships',payments:'payments',physical_assessments:'physical_assessments',legacy_records:'legacy_records',migration_findings:'migration_findings'},items=[];
+    for(const m of manifest){const table=tables[m.entity_type];let actual=0,missing=0,actualCents=0;
+      for(let start=0;start<Number(m.expected_count);start+=400){const parsed=JSON.parse(m.expected_ids_json),ids=parsed.slice(start,start+400);if(!ids.length)continue;const rows=await env.DB.prepare(`SELECT e.value AS expected_id,t.id AS actual_id${m.entity_type==='payments'?',t.amount_cents':''} FROM json_each(?1) e LEFT JOIN ${table} t ON t.id=e.value LIMIT ?2 OFFSET ?3`).bind(m.expected_ids_json,400,start).all();
+        for(const r of rows.results){if(r.actual_id)actual++;else missing++;if(m.entity_type==='payments'&&r.actual_id)actualCents+=Number(r.amount_cents);}}
+      if(m.entity_type==='legacy_records'||m.entity_type==='migration_findings'){
+        const scoped=await env.DB.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE migration_run_id=?1`).bind(runId).first();actual=Number(scoped.n);missing=Math.max(0,Number(m.expected_count)-actual);
+      }
+      items.push({entityType:m.entity_type,expectedCount:Number(m.expected_count),actualCount:actual,missingCount:missing,expectedCents:Number(m.expected_cents),actualCents:m.entity_type==='payments'?actualCents:null,match:actual===Number(m.expected_count)&&missing===0&&(m.entity_type!=='payments'||actualCents===Number(m.expected_cents))});
+    }
+    return json({migrationRunId:runId,status:run.status,sourceDigest:run.source_digest,items,complete:run.status==='committed'&&items.length===7&&items.every(x=>x.match),note:'Counts/IDs and net imported payment principal only; no PII is returned.'},200,origin,env);
+  }
   if(path==='/api/admins'&&req.method==='GET'){
     if(actor.role!=='owner') return json({error:'FORBIDDEN'},403,origin,env);
     const {results}=await env.DB.prepare('SELECT id,username,role,active,created_at,updated_at FROM admins ORDER BY username').all(); return json({items:results},200,origin,env);
@@ -338,7 +354,8 @@ async function route(req, env) {
   }
   if(adminMatch&&req.method==='DELETE'&&adminMatch[2]){
     if(actor.role!=='owner')return json({error:'FORBIDDEN'},403,origin,env);
-    const target=adminMatch[1],now=nowIso(),rid=uuid(),a=auditStmt(actor,'admin',target,'sessions_revoked',rid,null,await recordHash({targetAdminId:target,revokedAt:now},env));
+    const target=adminMatch[1],exists=await env.DB.prepare('SELECT id FROM admins WHERE id=?1').bind(target).first();if(!exists)return json({error:'NOT_FOUND'},404,origin,env);
+    const now=nowIso(),rid=uuid(),a=auditStmt(actor,'admin',target,'sessions_revoked',rid,null,await recordHash({targetAdminId:target,revokedAt:now},env));
     const mutation=env.DB.prepare('UPDATE admin_sessions SET revoked_at=?1 WHERE admin_id=?2 AND revoked_at IS NULL').bind(now,target);
     const audit=env.DB.prepare(`INSERT INTO audit_log(id,admin_id,entity_type,entity_id,action,occurred_at,request_id,before_digest,after_digest) SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9 WHERE EXISTS(SELECT 1 FROM admins WHERE id=?4)`).bind(...a.args);
     await env.DB.batch([mutation,audit]);return json({ok:true,adminId:target,revokedAt:now},200,origin,env);
