@@ -343,8 +343,11 @@ async function route(req, env) {
     return json({id,planId,planNameSnapshot:planName,priceCents:price,billingPeriod:period,nextDueOn:due,status,rowVersion:current.row_version,updatedAt:now},200,origin,env);
   }
   if (path === '/api/charges' && req.method === 'GET') {
-    const {results}=await env.DB.prepare(`SELECT id,membership_id,period_key,due_on,amount_cents,status,created_at,updated_at FROM monthly_charges ORDER BY due_on DESC LIMIT 100`).all();
-    return json({items:results},200,origin,env);
+    const studentId=String(url.searchParams.get('studentId')||''),limit=Math.max(1,Math.min(100,Number(url.searchParams.get('limit'))||50)),offset=Math.max(0,Number(url.searchParams.get('offset'))||0);
+    if(studentId&&!/^[0-9a-f-]{36}$/i.test(studentId))return json({error:'INVALID_STUDENT_ID'},400,origin,env);
+    const {results}=await env.DB.prepare(`SELECT c.id,c.membership_id,c.period_key,c.due_on,c.amount_cents,c.status,c.created_at,c.updated_at,m.student_id
+      FROM monthly_charges c JOIN memberships m ON m.id=c.membership_id WHERE (?1='' OR m.student_id=?1) ORDER BY c.due_on DESC LIMIT ?2 OFFSET ?3`).bind(studentId,limit,offset).all();
+    return json({items:results,limit,offset},200,origin,env);
   }
   if (path === '/api/charges' && req.method === 'POST') {
     const b = await bodyJson(req), id = uuid(), now = nowIso(), requestId = uuid();
@@ -371,8 +374,10 @@ async function route(req, env) {
 
   if (path === '/api/students' && req.method === 'GET') {
     const limit = Math.max(1, Math.min(100, Number(url.searchParams.get('limit')) || 50));
-    const offset = Math.max(0, Number(url.searchParams.get('offset')) || 0);
-    const { results } = await env.DB.prepare('SELECT * FROM students WHERE lifecycle_status != \'archived\' ORDER BY updated_at DESC LIMIT ?1 OFFSET ?2').bind(limit, offset).all();
+    const offset = Math.max(0, Number(url.searchParams.get('offset')) || 0),status=String(url.searchParams.get('status')||'nonarchived');
+    if(!['active','inactive','archived','all','nonarchived'].includes(status))return json({error:'INVALID_STUDENT_STATUS'},400,origin,env);
+    const { results } = await env.DB.prepare(`SELECT * FROM students WHERE (?1='all' OR (?1='nonarchived' AND lifecycle_status!='archived') OR lifecycle_status=?1)
+      ORDER BY updated_at DESC LIMIT ?2 OFFSET ?3`).bind(status,limit,offset).all();
     const items = [];
     for (const r of results) items.push({ id: r.id, legacyId: r.legacy_id, status: r.lifecycle_status, rowVersion: r.row_version, createdAt: r.created_at, updatedAt: r.updated_at, ...await decryptJson(r.private_data_ciphertext, r.private_data_iv, r.id, env) });
     return json({ items, limit, offset }, 200, origin, env);
@@ -524,14 +529,15 @@ async function route(req, env) {
     return json({ id: saved.id, paymentId: saved.payment_id, amountCents: saved.amount_cents, reversedAt: saved.reversed_at, duplicate: saved.id !== id }, saved.id === id ? 201 : 200, origin, env);
   }
   if (path === '/api/payments' && req.method === 'GET') {
-    const limit = Math.max(1, Math.min(100, Number(url.searchParams.get('limit')) || 50)), offset = Math.max(0, Number(url.searchParams.get('offset')) || 0);
+    const limit = Math.max(1, Math.min(100, Number(url.searchParams.get('limit')) || 50)), offset = Math.max(0, Number(url.searchParams.get('offset')) || 0),studentId=String(url.searchParams.get('studentId')||'');
+    if(studentId&&!/^[0-9a-f-]{36}$/i.test(studentId))return json({error:'INVALID_STUDENT_ID'},400,origin,env);
     const { results } = await env.DB.prepare(`SELECT p.id,p.student_id,p.amount_cents,p.received_at,p.method,p.external_reference,
       COALESCE((SELECT SUM(r.amount_cents) FROM payment_reversals r WHERE r.payment_id=p.id),0) AS reversed_cents,
       p.amount_cents-COALESCE((SELECT SUM(r.amount_cents) FROM payment_reversals r WHERE r.payment_id=p.id),0) AS net_received_cents,
       CASE WHEN p.amount_cents-COALESCE((SELECT SUM(r.amount_cents) FROM payment_reversals r WHERE r.payment_id=p.id),0)=0 THEN 'refunded'
            WHEN COALESCE((SELECT SUM(r.amount_cents) FROM payment_reversals r WHERE r.payment_id=p.id),0)>0 THEN 'partially_refunded'
            ELSE 'received' END AS status
-      FROM payments p ORDER BY p.received_at DESC LIMIT ?1 OFFSET ?2`).bind(limit, offset).all();
+      FROM payments p WHERE (?1='' OR p.student_id=?1) ORDER BY p.received_at DESC LIMIT ?2 OFFSET ?3`).bind(studentId,limit,offset).all();
     return json({ items: results, limit, offset }, 200, origin, env);
   }
 
