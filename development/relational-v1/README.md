@@ -36,9 +36,9 @@ Financeiro usa centavos inteiros, registros de pagamento append-only, idempotenc
 ## Validação local concluída
 
 - Python + SQLite local, sem dados reais: `python3 -m unittest -v` — **13 testes aprovados** para FKs, centavos, unicidade, imutabilidade, não gerar pagamento ao alterar vencimento, alocação acima do limite, estorno limitado com reabertura do saldo, atomicidade transacional local, preservação de campos legados, IDs estáveis e backup/migração sintéticos cifrados e recuperados.
-- **10 cenários de integração da API** executam o Worker diretamente num harness local com SQLite transacional: bootstrap único e autenticação, leitura privada bloqueada sem sessão, cadastro/edição cifrados, conflito entre gravações, plano/matrícula/cobrança idempotente, vencimento sem receita, pagamento idempotente, estorno que reabre saldo e novo pagamento que o quita, rejeição de sobrealocação e logout.
+- **11 cenários de integração da API** executam o Worker diretamente num harness local com SQLite transacional: bootstrap único, autenticação por desafio, leitura privada bloqueada, cadastro/edição cifrados, concorrência otimista, plano/matrícula/cobrança idempotentes, pagamento e estorno, reabertura de saldo com novo pagamento, rejeição de sobrealocação, expiração por 30 minutos de inatividade e logout.
 - Isso valida os fluxos do Worker sobre o contrato SQLite local; **não substitui execução no runtime Cloudflare Workers/D1**. Wrangler/Miniflare e integração remota não foram executados.
-- CI na branch `relational-foundation-v1`: duas revisões iniciais passaram (run 46685759073 e run 46689754469). Uma revisão posterior falhou no teste API de alocação por colisão de nome `amount_cents`; corrigi o SQL com a qualificação de coluna e ampliei o teste de reabertura. A revisão atual ainda aguarda nova execução CI aprovada.
+- CI da revisão-base `f87c1bac…` passou (run 46693225613). Esta revisão acrescenta expiração por inatividade de sessão; requer uma nova execução CI antes de ser considerada validada.
 
 Não foi executado D1 remoto, benchmark real, teste biométrico/financeiro real, navegador final nem deploy.
 

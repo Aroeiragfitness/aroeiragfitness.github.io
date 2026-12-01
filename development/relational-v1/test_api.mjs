@@ -108,6 +108,11 @@ const invalidAllocation=await call(`/api/payments/${payment.id}/allocations`,{me
 if(invalidAllocation.status!==409)console.error('allocation rejection db diagnostic',globalThis.__lastDbError);assert.equal(invalidAllocation.status,409);
 assert.equal((await DB.prepare('SELECT COUNT(*) AS n FROM audit_log').first()).n,rollbackCountBefore);
 report.tests.push('over-allocation rejected as conflict with no audit side effect');
-const after=await call('/api/auth/logout',{method:'POST',token:auth.token});assert.equal(after.status,200);assert.equal((await call('/api/me',{token:auth.token})).status,401);report.tests.push('logout revokes session');
+await DB.prepare("UPDATE admin_sessions SET last_seen_at=?1 WHERE token_hash=?2").bind(new Date(Date.now()-31*60_000).toISOString(),Buffer.from(await crypto.subtle.digest('SHA-256',Buffer.from(auth.token))).toString('base64url')).run();
+assert.equal((await call('/api/me',{token:auth.token})).status,401);report.tests.push('idle sessions expire after 30 minutes');
+let renewed;
+globalThis.fetch=async(url,opts={})=>{const req=new Request(String(url),opts);const h=new Headers(req.headers);h.set('Origin',env.ALLOWED_ORIGIN);return worker.fetch(new Request(req,{headers:h}),env)};
+try{renewed=await loginWithChallenge(base,'owner',password)}finally{globalThis.fetch=originalFetch}
+const after=await call('/api/auth/logout',{method:'POST',token:renewed.token});assert.equal(after.status,200);assert.equal((await call('/api/me',{token:renewed.token})).status,401);report.tests.push('logout revokes session');
 console.log(JSON.stringify({ok:true,testCount:report.tests.length,tests:report.tests},null,2));
 await rm(DBFILE,{force:true});

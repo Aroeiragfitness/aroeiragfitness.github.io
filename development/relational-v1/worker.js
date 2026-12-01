@@ -68,16 +68,26 @@ async function decryptJson(ciphertext, iv, entityId, env) {
   const data = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(iv), additionalData: aad }, key, unb64(ciphertext));
   return JSON.parse(decoder.decode(data));
 }
+const SESSION_IDLE_MS = 30 * 60_000;
+const SESSION_TOUCH_MS = 5 * 60_000;
 async function session(req, env) {
   const h = req.headers.get('Authorization') || '';
   if (!h.startsWith('Bearer ')) return null;
   const token = h.slice(7).trim();
   if (token.length < 40 || token.length > 200) return null;
-  const tokenHash = b64(await digest(token));
-  return env.DB.prepare(`SELECT s.id AS session_id, s.admin_id, a.username, a.role
+  const tokenHash = b64(await digest(token)), now = Date.now(), nowText = new Date(now).toISOString();
+  const actor = await env.DB.prepare(`SELECT s.id AS session_id, s.admin_id, s.last_seen_at, a.username, a.role
     FROM admin_sessions s JOIN admins a ON a.id=s.admin_id
-    WHERE s.token_hash=?1 AND s.revoked_at IS NULL AND s.expires_at>?2 AND a.active=1`)
-    .bind(tokenHash, nowIso()).first();
+    WHERE s.token_hash=?1 AND s.revoked_at IS NULL AND s.expires_at>?2 AND s.last_seen_at>?3 AND a.active=1`)
+    .bind(tokenHash, nowText, new Date(now - SESSION_IDLE_MS).toISOString()).first();
+  if (!actor) return null;
+  // Touch at most once every five minutes to enforce inactivity without
+  // turning every authenticated request into a D1 write.
+  if (now - Date.parse(actor.last_seen_at) >= SESSION_TOUCH_MS) {
+    await env.DB.prepare('UPDATE admin_sessions SET last_seen_at=?1 WHERE id=?2 AND last_seen_at=?3 AND revoked_at IS NULL')
+      .bind(nowText, actor.session_id, actor.last_seen_at).run();
+  }
+  return actor;
 }
 function auditStmt(actor, entityType, entityId, action, requestId, beforeDigest, afterDigest) {
   return { sql: `INSERT INTO audit_log(id,admin_id,entity_type,entity_id,action,occurred_at,request_id,before_digest,after_digest)
