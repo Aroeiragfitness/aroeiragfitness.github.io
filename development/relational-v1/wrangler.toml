@@ -1,0 +1,17 @@
+# Isolated development scaffold only. Do not deploy this file to the production account.
+# The database_id is intentionally a local-only placeholder; no remote dev D1 was created.
+name = "aroeira-gfitness-relational-lab"
+main = "worker.js"
+compatibility_date = "2026-11-01"
+workers_dev = false
+
+[[d1_databases]]
+binding = "DB"
+database_name = "aroeira-gfitness-relational-local"
+database_id = "00000000-0000-4000-8000-000000000001"
+
+[vars]
+ALLOWED_ORIGIN = "http://localhost:8788"
+
+# APP_DATA_KEY, RATE_LIMIT_PEPPER, AUTH_BOOTSTRAP_SECRET must be supplied locally
+# via ignored .dev.vars or Wrangler secrets. Never put them in this repository.

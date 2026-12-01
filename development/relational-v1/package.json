@@ -1,0 +1,10 @@
+{
+  "name": "aroeira-gfitness-relational-lab",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "check:worker": "node --check worker.js && node --check auth-client.js",
+    "test:python": "python3 -m unittest -v test_relational.py",
+    "dev": "npx --yes wrangler@4.170.0 dev --local"
+  }
+}

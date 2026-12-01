@@ -1,0 +1,9 @@
+.dev.vars
+.wrangler/
+node_modules/
+__pycache__/
+*.pyc
+*.agfb
+*.export.sql
+*.db
+*.sqlite*

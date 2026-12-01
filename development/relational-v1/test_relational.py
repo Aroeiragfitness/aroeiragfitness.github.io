@@ -1,0 +1,118 @@
+import json, os, sqlite3, sys, tempfile, unittest
+from pathlib import Path
+from backup import seal, open_backup, validate_sql
+from legacy_migration import normalize_vault, parse_money_cents, valid_iso_date, FORMAT, VAULT_AAD, ITERATIONS
+from migration_tool import stage
+from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+import base64
+ROOT=Path(__file__).parent
+SCHEMA=(ROOT/'schema.sql').read_text()
+
+class RelationalSchemaTests(unittest.TestCase):
+ def setUp(self):
+  self.db=sqlite3.connect(':memory:'); self.db.row_factory=sqlite3.Row; self.db.execute('PRAGMA foreign_keys=ON'); self.db.executescript(SCHEMA)
+  self.db.execute("INSERT INTO admins VALUES('admin-1','owner','salt','hash','PBKDF2-SHA256',600000,'owner',1,'2026-01-01','2026-01-01')")
+  self.db.execute("INSERT INTO students(id,lifecycle_status,private_data_ciphertext,private_data_iv,created_at,updated_at) VALUES('student-1','active','cipher','iv','2026-01-01','2026-01-01')")
+  self.db.execute("INSERT INTO students(id,lifecycle_status,private_data_ciphertext,private_data_iv,created_at,updated_at) VALUES('student-2','active','cipher','iv','2026-01-01','2026-01-01')")
+  self.db.execute("INSERT INTO plans(id,name,amount_cents,billing_period,created_at,updated_at) VALUES('plan-1','Mensal',6990,'month','2026','2026')")
+  self.db.execute("INSERT INTO memberships(id,student_id,plan_id,plan_name_snapshot,price_cents_snapshot,billing_period_snapshot,status,created_at,updated_at) VALUES('member-1','student-1','plan-1','Mensal',6990,'month','active','2026','2026')")
+  self.db.execute("INSERT INTO monthly_charges(id,membership_id,period_key,due_on,amount_cents,status,created_at,updated_at) VALUES('charge-1','member-1','2026-12','2026-12-10',6990,'open','2026','2026')")
+  self.db.commit()
+ def payment(self,id='pay-1',key='key-payment-00000001',amount=6990,student='student-1'):
+  self.db.execute("INSERT INTO payments(id,student_id,membership_id,amount_cents,received_at,method,idempotency_key,recorded_by,created_at,updated_at) VALUES(?,?,NULL,?,'2026-12-01T12:00:00Z','pix',?,'admin-1','2026','2026')",(id,student,amount,key))
+ def test_schema_and_foreign_keys(self):
+  tables={r[0] for r in self.db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+  expected={'students','plans','memberships','monthly_charges','payments','payment_allocations','payment_reversals','payment_allocation_reversals','auth_challenges','auth_rate_limits','physical_assessments','admins','admin_sessions','settings','audit_log','legacy_records','migration_runs','migration_findings'}
+  self.assertTrue(expected <= tables)
+  with self.assertRaises(sqlite3.IntegrityError): self.db.execute("INSERT INTO memberships(id,student_id,plan_name_snapshot,price_cents_snapshot,billing_period_snapshot,status,created_at,updated_at) VALUES('bad','missing','bad',1,'month','active','x','x')")
+ def test_amounts_are_integer_cents(self):
+  self.assertEqual(parse_money_cents('R$ 1.234,56'),123456); self.assertEqual(parse_money_cents(69.9),6990)
+  self.assertIsNone(parse_money_cents('69,999')); self.assertIsNone(parse_money_cents(-3))
+  with self.assertRaises(sqlite3.IntegrityError): self.db.execute("INSERT INTO plans(id,name,amount_cents,billing_period,created_at,updated_at) VALUES('bad','Bad',69.9,'month','x','x')")
+ def test_payment_idempotency_and_immutable_history(self):
+  self.payment()
+  with self.assertRaises(sqlite3.IntegrityError): self.payment(id='pay-2')
+  with self.assertRaises(sqlite3.IntegrityError): self.db.execute("DELETE FROM payments WHERE id='pay-1'")
+ def test_charge_month_unique_and_due_edit_does_not_create_payment(self):
+  self.db.execute("UPDATE memberships SET next_due_on='2027-01-10' WHERE id='member-1'")
+  self.assertEqual(self.db.execute('SELECT COUNT(*) FROM payments').fetchone()[0],0)
+  with self.assertRaises(sqlite3.IntegrityError): self.db.execute("INSERT INTO monthly_charges(id,membership_id,period_key,due_on,amount_cents,created_at,updated_at) VALUES('charge-2','member-1','2026-12','2026-12-11',6990,'x','x')")
+ def test_allocation_prevents_overpayment_and_cross_student(self):
+  self.payment()
+  self.db.execute("INSERT INTO payment_allocations VALUES('alloc-1','pay-1','charge-1',5000,'allocation-idem-0001','2026')")
+  with self.assertRaises(sqlite3.IntegrityError): self.db.execute("INSERT INTO payment_allocations VALUES('alloc-2','pay-1','charge-1',1991,'allocation-idem-0002','2026')")
+  self.db.execute("INSERT INTO memberships(id,student_id,plan_name_snapshot,price_cents_snapshot,billing_period_snapshot,status,created_at,updated_at) VALUES('member-2','student-2','Other',200,'month','active','2026','2026')")
+  self.db.execute("INSERT INTO monthly_charges(id,membership_id,period_key,due_on,amount_cents,created_at,updated_at) VALUES('charge-2','member-2','2026-12','2026-12-10',200,'2026','2026')")
+  with self.assertRaises(sqlite3.IntegrityError): self.db.execute("INSERT INTO payment_allocations VALUES('alloc-3','pay-1','charge-2',100,'allocation-idem-0003','2026')")
+ def test_reversal_is_immutable_and_bounded(self):
+  self.payment(); self.db.execute("INSERT INTO payment_reversals(id,payment_id,amount_cents,reversed_at,reason_ciphertext,request_digest,idempotency_key,recorded_by,created_at) VALUES('rev-1','pay-1',2000,'2026-12-02','cipher','digest','reversal-idem-0001','admin-1','2026')")
+  with self.assertRaises(sqlite3.IntegrityError): self.db.execute("INSERT INTO payment_reversals(id,payment_id,amount_cents,reversed_at,reason_ciphertext,request_digest,idempotency_key,recorded_by,created_at) VALUES('rev-2','pay-1',5000,'2026-12-02','cipher','digest','reversal-idem-0002','admin-1','2026')")
+  with self.assertRaises(sqlite3.IntegrityError): self.db.execute("UPDATE payment_reversals SET amount_cents=1 WHERE id='rev-1'")
+  self.assertEqual(self.db.execute("SELECT net_received_cents FROM v_payment_net_received WHERE id='pay-1'").fetchone()[0],4990)
+ def test_reversal_reopens_allocated_charge_without_deleting_payment(self):
+  self.payment()
+  self.db.execute("INSERT INTO payment_allocations VALUES('alloc-1','pay-1','charge-1',6990,'allocation-idem-0001','2026')")
+  self.db.execute("INSERT INTO payment_reversals(id,payment_id,amount_cents,reversed_at,reason_ciphertext,request_digest,idempotency_key,recorded_by,created_at) VALUES('rev-1','pay-1',3000,'2026-12-02','cipher','digest','reversal-idem-0001','admin-1','2026')")
+  self.db.execute("INSERT INTO payment_allocation_reversals VALUES('ar-1','rev-1','alloc-1',3000,'alloc-rev-idem-000001','2026')")
+  row=self.db.execute("SELECT allocated_cents,balance_cents,calculated_status FROM v_monthly_charge_balance WHERE id='charge-1'").fetchone()
+  self.assertEqual(tuple(row),(3990,3000,'partial'))
+  self.assertEqual(self.db.execute("SELECT COUNT(*) FROM payments WHERE id='pay-1'").fetchone()[0],1)
+  with self.assertRaises(sqlite3.IntegrityError): self.db.execute("INSERT INTO payment_allocation_reversals VALUES('ar-2','rev-1','alloc-1',5000,'alloc-rev-idem-000002','2026')")
+ def test_batch_failure_rolls_back(self):
+  self.db.execute('BEGIN')
+  try:
+   self.payment()
+   self.db.execute("INSERT INTO payments(id,student_id,amount_cents,received_at,method,idempotency_key,recorded_by,created_at,updated_at) VALUES('bad','missing',100,'2026','pix','key-payment-00000002','admin-1','2026','2026')")
+  except sqlite3.IntegrityError: self.db.rollback()
+  self.assertEqual(self.db.execute('SELECT COUNT(*) FROM payments').fetchone()[0],0)
+
+class LegacyMigrationTests(unittest.TestCase):
+ def test_preserve_unknown_fields_legacy_and_findings(self):
+  source={'students':[{'id':1,'name':'Joana','plan':'Mensal','value':'69,90','due':'2026-12-15','paymentHistory':[{'date':'2026-11-15','value':'69,90','month':'NOV/2026'},{'date':'2026-11-15','value':'69,90','month':'NOV/2026'},{'date':'bad','value':'x'}],'evaluations':[{'id':4,'date':'2026-10-01','peso':'60','newUnknownMetric':'x'}],'unknownObject':{'kept':True}}, {'id':1,'name':'Duplicate','customField':7}], 'history':[{'unknownRoot':True}],'lastUpdate':'2026-11-24T17:55:58.810Z'}
+  x=normalize_vault(source)
+  self.assertEqual(x['summary']['source_students'],2); self.assertEqual(x['summary']['normalized_students'],2)
+  self.assertNotEqual(x['students'][0]['id'],x['students'][1]['id'])
+  self.assertEqual(x['summary']['valid_payments'],2); self.assertEqual(x['summary']['valid_payment_cents'],13980)
+  self.assertEqual(x['summary']['assessments'],1); self.assertGreaterEqual(x['summary']['blocking_findings'],1)
+  archive=json.dumps(x['archive'],ensure_ascii=False)
+  self.assertIn('unknownObject',archive); self.assertIn('newUnknownMetric',archive); self.assertIn('unknownRoot',archive)
+ def test_stable_repeatable_ids_and_validators(self):
+  d={'students':[{'id':'A','name':'N','plan':'Plano Mensal','value':'10,00'}],'history':[]}
+  a=normalize_vault(d); b=normalize_vault(d)
+  self.assertEqual(a['students'][0]['id'],b['students'][0]['id']); self.assertEqual(a['payments'],b['payments'])
+  self.assertTrue(valid_iso_date('2026-02-28')); self.assertFalse(valid_iso_date('2026-02-30'))
+  with self.assertRaises(ValueError): normalize_vault({'students':[]})
+ def test_encrypted_vault_to_encrypted_migration_bundle(self):
+  password='synthetic-vault-password'; app_key=os.urandom(32); salt=os.urandom(16); iv=os.urandom(12)
+  data={'students':[{'id':7,'name':'Synthetic Secret Name','email':'synthetic@example.invalid','plan':'Mensal','value':'69,90','due':'2026-12-15','paymentHistory':[{'date':'2026-11-15','value':'69,90','month':'NOVEMBRO'}],'evaluations':[{'id':1,'date':'2026-10-10','peso':'71','customSensitive':'retained'}]}],'history':[{'old':'legacy'}],'lastUpdate':'2026-11-24T17:55:58.810Z'}
+  kdf=PBKDF2HMAC(algorithm=hashes.SHA256(),length=32,salt=salt,iterations=ITERATIONS); key=kdf.derive(password.encode())
+  ciphertext=AESGCM(key).encrypt(iv,json.dumps(data,separators=(',',':')).encode(),VAULT_AAD)
+  envelope={'format':FORMAT,'version':1,'kdf':'PBKDF2-SHA256','iterations':ITERATIONS,'salt':base64.b64encode(salt).decode(),'iv':base64.b64encode(iv).decode(),'ciphertext':base64.b64encode(ciphertext).decode(),'cloudRevision':91}
+  with tempfile.TemporaryDirectory() as td:
+   backup=Path(td)/'vault.json'; out=Path(td)/'bundle.json'; backup.write_text(json.dumps(envelope))
+   report=stage(backup,password,base64.b64encode(app_key).decode(),out,'91')
+   raw=out.read_bytes(); self.assertNotIn(b'Synthetic Secret Name',raw); self.assertNotIn(b'synthetic@example.invalid',raw)
+   box=json.loads(raw); aad=b'AroeiraRelationalMigration:v1:'+box['source_digest'].encode()
+   plaintext=AESGCM(app_key).decrypt(base64.b64decode(box['iv']),base64.b64decode(box['ciphertext']),aad)
+   bundle=json.loads(plaintext); summary=bundle['normalized']['summary']
+   self.assertEqual(summary['source_students'],1); self.assertEqual(summary['valid_payments'],1); self.assertEqual(summary['assessments'],1)
+   self.assertEqual(bundle['source_revision'],'91'); self.assertIn('customSensitive',json.dumps(bundle['normalized']['archive']))
+   self.assertTrue(report['ok'])
+
+class BackupTests(unittest.TestCase):
+ def test_encrypted_backup_roundtrip_and_integrity(self):
+  sql=b'CREATE TABLE t(id INTEGER PRIMARY KEY,value TEXT); INSERT INTO t VALUES(1,"synthetic");'
+  box=seal(sql,'a-long-synthetic-passphrase-123')
+  out,meta=open_backup(box,'a-long-synthetic-passphrase-123')
+  self.assertEqual(out,sql); self.assertEqual(validate_sql(out),'ok')
+  with self.assertRaises(Exception): open_backup(box,'wrong-passphrase')
+  damaged=bytearray(box); damaged[-4]^=1
+  with self.assertRaises(Exception): open_backup(bytes(damaged),'a-long-synthetic-passphrase-123')
+ def test_restore_creates_equivalent_isolated_database(self):
+  sql=b'CREATE TABLE sample(id INTEGER PRIMARY KEY, amount_cents INTEGER); INSERT INTO sample VALUES(1,6990);'
+  restored,_=open_backup(seal(sql,'synthetic-safe-passphrase-678'), 'synthetic-safe-passphrase-678')
+  con=sqlite3.connect(':memory:'); con.executescript(restored.decode()); self.assertEqual(con.execute('SELECT SUM(amount_cents) FROM sample').fetchone()[0],6990); con.close()
+
+if __name__=='__main__': unittest.main(verbosity=2)

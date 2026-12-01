@@ -1,0 +1,485 @@
+'use strict';
+
+// Relational v1 foundation. This Worker is NOT deployed to production.
+// It requires AUTH_BOOTSTRAP_SECRET and a 32-byte base64 APP_DATA_KEY.
+const KDF_ITERATIONS = 600_000;
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+function b64(bytes) {
+  let s = '';
+  for (const b of bytes) s += String.fromCharCode(b);
+  return btoa(s).replace(/=/g, '').replace(/\+/g, '-').replace(/\//g, '_');
+}
+function unb64(s) {
+  const v = String(s || '').replace(/-/g, '+').replace(/_/g, '/');
+  return Uint8Array.from(atob(v), c => c.charCodeAt(0));
+}
+async function digest(value) { return new Uint8Array(await crypto.subtle.digest('SHA-256', typeof value === 'string' ? encoder.encode(value) : value)); }
+function eq(a, b) {
+  const x = String(a || ''), y = String(b || ''); let d = x.length ^ y.length;
+  for (let i = 0; i < Math.max(x.length, y.length); i++) d |= (x.charCodeAt(i) || 0) ^ (y.charCodeAt(i) || 0);
+  return d === 0;
+}
+function nowIso() { return new Date().toISOString(); }
+function uuid() { return crypto.randomUUID(); }
+function headers(origin, env) {
+  const h = {
+    'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store, max-age=0',
+    'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'X-Frame-Options': 'DENY',
+    'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'"
+  };
+  if (origin && origin === env.ALLOWED_ORIGIN) {
+    h['Access-Control-Allow-Origin'] = env.ALLOWED_ORIGIN;
+    h['Access-Control-Allow-Methods'] = 'GET,POST,PATCH,OPTIONS';
+    h['Access-Control-Allow-Headers'] = 'Authorization,Content-Type,Idempotency-Key,If-Match,X-Bootstrap-Secret';
+    h['Access-Control-Max-Age'] = '600'; h.Vary = 'Origin';
+  }
+  return h;
+}
+function json(body, status, origin, env) { return new Response(JSON.stringify(body), { status, headers: headers(origin, env) }); }
+async function bodyJson(req) {
+  const length=Number(req.headers.get('Content-Length')||0);
+  if(length>128*1024) throw new Error('PAYLOAD_TOO_LARGE');
+  const text = await req.text();
+  if (encoder.encode(text).length > 128 * 1024) throw new Error('PAYLOAD_TOO_LARGE');
+  try { return JSON.parse(text || '{}'); } catch { throw new Error('INVALID_JSON'); }
+}
+function validDate(s) {
+  if(typeof s!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
+  const d=new Date(`${s}T00:00:00.000Z`);
+  return !Number.isNaN(d.getTime())&&d.toISOString().slice(0,10)===s;
+}
+function cents(v) { return Number.isSafeInteger(v) && v >= 0; }
+async function appKey(env) {
+  if (!env.APP_DATA_KEY) throw new Error('APP_DATA_KEY_NOT_CONFIGURED');
+  const raw = unb64(env.APP_DATA_KEY);
+  if (raw.length !== 32) throw new Error('APP_DATA_KEY_INVALID');
+  return crypto.subtle.importKey('raw', raw, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+}
+async function encryptJson(value, entityId, env) {
+  const key = await appKey(env), iv = crypto.getRandomValues(new Uint8Array(12));
+  const aad = encoder.encode(`AroeiraRelational:v1:${entityId}`);
+  const data = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: aad }, key, encoder.encode(JSON.stringify(value)));
+  return { ciphertext: b64(new Uint8Array(data)), iv: b64(iv), version: 1 };
+}
+async function decryptJson(ciphertext, iv, entityId, env) {
+  const key = await appKey(env), aad = encoder.encode(`AroeiraRelational:v1:${entityId}`);
+  const data = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(iv), additionalData: aad }, key, unb64(ciphertext));
+  return JSON.parse(decoder.decode(data));
+}
+async function session(req, env) {
+  const h = req.headers.get('Authorization') || '';
+  if (!h.startsWith('Bearer ')) return null;
+  const token = h.slice(7).trim();
+  if (token.length < 40 || token.length > 200) return null;
+  const tokenHash = b64(await digest(token));
+  return env.DB.prepare(`SELECT s.id AS session_id, s.admin_id, a.username, a.role
+    FROM admin_sessions s JOIN admins a ON a.id=s.admin_id
+    WHERE s.token_hash=?1 AND s.revoked_at IS NULL AND s.expires_at>?2 AND a.active=1`)
+    .bind(tokenHash, nowIso()).first();
+}
+function auditStmt(actor, entityType, entityId, action, requestId, beforeDigest, afterDigest) {
+  return { sql: `INSERT INTO audit_log(id,admin_id,entity_type,entity_id,action,occurred_at,request_id,before_digest,after_digest)
+    VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)`, args: [uuid(), actor.admin_id, entityType, entityId, action, nowIso(), requestId, beforeDigest, afterDigest] };
+}
+async function recordHash(value) { return b64(await digest(JSON.stringify(value))); }
+async function requireActor(req, env) { return session(req, env); }
+
+async function route(req, env) {
+  const origin = req.headers.get('Origin') || '';
+  if (origin && origin !== env.ALLOWED_ORIGIN) return json({ error: 'FORBIDDEN_ORIGIN' }, 403, '', env);
+  if (req.method === 'OPTIONS') return origin === env.ALLOWED_ORIGIN ? new Response(null, { status: 204, headers: headers(origin, env) }) : new Response(null, { status: 403 });
+  const url = new URL(req.url), path = url.pathname;
+  if (req.method === 'GET' && path === '/api/health') return json({ ok: true, service: 'aroeira-relational-isolated', schema: 1 }, 200, origin, env);
+
+  // One-time, isolated-environment provisioning. Delete AUTH_BOOTSTRAP_SECRET
+  // after use; this route is never enabled in the production worker in this phase.
+  if (req.method === 'POST' && path === '/api/auth/bootstrap') {
+    const supplied = req.headers.get('X-Bootstrap-Secret') || '';
+    if (!env.AUTH_BOOTSTRAP_SECRET || !eq(supplied, env.AUTH_BOOTSTRAP_SECRET)) return json({ error: 'NOT_FOUND' }, 404, origin, env);
+    const count = await env.DB.prepare('SELECT COUNT(*) AS n FROM admins').first();
+    if (Number(count.n) !== 0) return json({ error: 'BOOTSTRAP_CLOSED' }, 409, origin, env);
+    const b = await bodyJson(req), salt = unb64(b.salt || ''), verifier = unb64(b.passwordVerifier || ''), iterations = Number(b.iterations);
+    if (typeof b.username !== 'string' || !b.username.trim() || b.username.length > 120 || salt.length !== 16 || verifier.length !== 32 || iterations !== KDF_ITERATIONS) return json({ error: 'INVALID_BOOTSTRAP' }, 400, origin, env);
+    const id = uuid(), now = nowIso();
+    await env.DB.prepare(`INSERT INTO admins(id,username,password_salt,password_hash,password_algorithm,password_iterations,role,active,created_at,updated_at)
+      VALUES(?1,?2,?3,?4,'PBKDF2-SHA256',?5,'owner',1,?6,?6)`)
+      .bind(id,b.username.trim(),b.salt,b.passwordVerifier,iterations,now).run();
+    return json({ ok: true, adminId: id }, 201, origin, env);
+  }
+
+  // Password KDF is done in the browser (PBKDF2-SHA256/600k); only a
+  // one-use HMAC challenge proof crosses the network. No password or KDF key is logged.
+  if (req.method === 'POST' && path === '/api/auth/challenge') {
+    const body = await bodyJson(req), username = String(body.username || '').trim().slice(0, 120);
+    if (!username) return json({ error: 'INVALID_REQUEST' }, 400, origin, env);
+    const ip = req.headers.get('CF-Connecting-IP') || 'unknown';
+    const ipHash = b64(await digest(`${env.RATE_LIMIT_PEPPER || env.APP_DATA_KEY || 'local'}:${ip}`));
+    const previous = await env.DB.prepare('SELECT attempts,reset_at FROM auth_rate_limits WHERE ip_hash=?1').bind(ipHash).first();
+    const now = Date.now();
+    if (previous && Date.parse(previous.reset_at) > now && Number(previous.attempts) >= 8) return json({ error: 'RATE_LIMITED' }, 429, origin, env);
+    await env.DB.prepare(`INSERT INTO auth_rate_limits(ip_hash,attempts,reset_at) VALUES(?1,1,?2)
+      ON CONFLICT(ip_hash) DO UPDATE SET attempts=CASE WHEN auth_rate_limits.reset_at<=?3 THEN 1 ELSE auth_rate_limits.attempts+1 END,
+      reset_at=CASE WHEN auth_rate_limits.reset_at<=?3 THEN ?2 ELSE auth_rate_limits.reset_at END`)
+      .bind(ipHash,new Date(now+15*60_000).toISOString(),nowIso()).run();
+    const id = uuid(), nonce = b64(crypto.getRandomValues(new Uint8Array(32)));
+    await env.DB.prepare('DELETE FROM auth_challenges WHERE expires_at<?1').bind(nowIso()).run();
+    await env.DB.prepare('INSERT INTO auth_challenges(id,username,nonce,ip_hash,expires_at,created_at) VALUES(?1,?2,?3,?4,?5,?6)')
+      .bind(id, username, nonce, ipHash, new Date(now + 5 * 60_000).toISOString(), nowIso()).run();
+    // Same shape for unknown usernames; client derives against a random salt.
+    const admin = await env.DB.prepare('SELECT password_salt,password_iterations FROM admins WHERE username=?1 AND active=1').bind(username).first();
+    return json({ challengeId: id, nonce, salt: admin?.password_salt || b64(crypto.getRandomValues(new Uint8Array(16))), iterations: admin?.password_iterations || KDF_ITERATIONS }, 200, origin, env);
+  }
+  if (req.method === 'POST' && path === '/api/auth/login') {
+    const body = await bodyJson(req), username = String(body.username || '').trim().slice(0, 120);
+    const challenge = await env.DB.prepare('SELECT * FROM auth_challenges WHERE id=?1 AND username=?2 AND expires_at>?3').bind(String(body.challengeId || ''), username, nowIso()).first();
+    if (!challenge) return json({ error: 'INVALID_CREDENTIALS' }, 401, origin, env);
+    await env.DB.prepare('DELETE FROM auth_challenges WHERE id=?1').bind(challenge.id).run();
+    const admin = await env.DB.prepare('SELECT * FROM admins WHERE username=?1 AND active=1').bind(username).first();
+    if (challenge.ip_hash !== b64(await digest(`${env.RATE_LIMIT_PEPPER || env.APP_DATA_KEY || 'local'}:${req.headers.get('CF-Connecting-IP') || 'unknown'}`))) return json({ error: 'INVALID_CREDENTIALS' }, 401, origin, env);
+    let valid = false;
+    if (admin && Number(admin.password_iterations) === KDF_ITERATIONS) {
+      try {
+        const key = await crypto.subtle.importKey('raw', unb64(admin.password_hash), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+        const msg = `${challenge.id}:${challenge.nonce}:${username.toLowerCase()}`;
+        const expected = b64(new Uint8Array(await crypto.subtle.sign('HMAC', key, encoder.encode(msg))));
+        valid = eq(expected, String(body.proof || ''));
+      } catch { valid = false; }
+    }
+    if (!valid) return json({ error: 'INVALID_CREDENTIALS' }, 401, origin, env);
+    await env.DB.prepare('DELETE FROM auth_rate_limits WHERE ip_hash=?1').bind(challenge.ip_hash).run();
+    const token = b64(crypto.getRandomValues(new Uint8Array(32))), tokenHash = b64(await digest(token)), sid = uuid(), now = Date.now();
+    await env.DB.prepare('DELETE FROM admin_sessions WHERE expires_at<?1 OR revoked_at<?2').bind(nowIso(),new Date(now-30*24*60*60_000).toISOString()).run();
+    await env.DB.prepare('INSERT INTO admin_sessions(id,admin_id,token_hash,created_at,expires_at,last_seen_at) VALUES(?1,?2,?3,?4,?5,?4)')
+      .bind(sid, admin.id, tokenHash, nowIso(), new Date(now + 8 * 60 * 60_000).toISOString()).run();
+    return json({ token, expiresIn: 28800, user: { id: admin.id, username: admin.username, role: admin.role } }, 200, origin, env);
+  }
+  if (req.method === 'POST' && path === '/api/auth/logout') {
+    const actor = await session(req, env);
+    if (actor) await env.DB.prepare('UPDATE admin_sessions SET revoked_at=?1 WHERE id=?2').bind(nowIso(), actor.session_id).run();
+    return json({ ok: true }, 200, origin, env);
+  }
+
+  const actor = await requireActor(req, env);
+  if (!actor) return json({ error: 'UNAUTHORIZED' }, 401, origin, env);
+  if (req.method === 'GET' && path === '/api/me') return json({ user: { id: actor.admin_id, username: actor.username, role: actor.role } }, 200, origin, env);
+
+  if (path === '/api/physical-assessments' && req.method === 'GET') {
+    const studentId = String(url.searchParams.get('studentId') || '');
+    const limit = Math.max(1, Math.min(100, Number(url.searchParams.get('limit')) || 50));
+    const { results } = await env.DB.prepare(`SELECT id,student_id,assessed_on,measurements_ciphertext,measurements_iv,encryption_version,notes_ciphertext,created_at,legacy_id
+      FROM physical_assessments WHERE (?1='' OR student_id=?1) ORDER BY assessed_on DESC LIMIT ?2`).bind(studentId,limit).all();
+    const items=[];
+    for (const r of results) items.push({id:r.id,studentId:r.student_id,assessedOn:r.assessed_on,
+      measurements:await decryptJson(r.measurements_ciphertext,r.measurements_iv,r.id,env),createdAt:r.created_at,legacyId:r.legacy_id});
+    return json({items},200,origin,env);
+  }
+  if (path === '/api/physical-assessments' && req.method === 'POST') {
+    const b=await bodyJson(req), id=uuid(), now=nowIso(), requestId=uuid();
+    if (!/^[0-9a-f-]{36}$/i.test(String(b.studentId||'')) || !validDate(b.assessedOn) || !b.measurements || typeof b.measurements!=='object' || Array.isArray(b.measurements)) return json({error:'INVALID_ASSESSMENT'},400,origin,env);
+    if (!await env.DB.prepare("SELECT id FROM students WHERE id=?1 AND lifecycle_status!='archived'").bind(b.studentId).first()) return json({error:'STUDENT_NOT_FOUND'},404,origin,env);
+    const measures=await encryptJson(b.measurements,id,env), notes=b.notes?await encryptJson({notes:String(b.notes).slice(0,2000)},`${id}:notes`,env):null;
+    const a=auditStmt(actor,'physical_assessment',id,'created',requestId,null,await recordHash({studentId:b.studentId,assessedOn:b.assessedOn}));
+    await env.DB.batch([
+      env.DB.prepare(`INSERT INTO physical_assessments(id,student_id,assessed_on,measurements_ciphertext,measurements_iv,encryption_version,notes_ciphertext,recorded_by,created_at)
+       VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)`).bind(id,b.studentId,b.assessedOn,measures.ciphertext,measures.iv,measures.version,notes?JSON.stringify(notes):null,actor.admin_id,now),
+      env.DB.prepare(a.sql).bind(...a.args)
+    ]);
+    return json({id,studentId:b.studentId,assessedOn:b.assessedOn,createdAt:now},201,origin,env);
+  }
+  if (path === '/api/settings' && req.method === 'GET') {
+    if(actor.role!=='owner') return json({error:'FORBIDDEN'},403,origin,env);
+    const {results}=await env.DB.prepare('SELECT setting_key,value_ciphertext,value_iv,updated_at,row_version FROM settings ORDER BY setting_key').all();
+    const items=[]; for(const r of results) items.push({key:r.setting_key,value:await decryptJson(r.value_ciphertext,r.value_iv,r.setting_key,env),updatedAt:r.updated_at,rowVersion:r.row_version});
+    return json({items},200,origin,env);
+  }
+  if (path === '/api/settings' && req.method === 'PUT') {
+    if(actor.role!=='owner') return json({error:'FORBIDDEN'},403,origin,env);
+    const b=await bodyJson(req); if(typeof b.key!=='string'||! /^[a-z][a-z0-9_.-]{1,79}$/i.test(b.key)||b.value===undefined||!Number.isSafeInteger(b.rowVersion)||b.rowVersion<0) return json({error:'INVALID_SETTING'},400,origin,env);
+    const old=await env.DB.prepare('SELECT row_version,value_ciphertext,value_iv FROM settings WHERE setting_key=?1').bind(b.key).first();
+    if(Number(old?.row_version||0)!==b.rowVersion) return json({error:'CONFLICT',rowVersion:Number(old?.row_version||0)},409,origin,env);
+    const enc=await encryptJson(b.value,b.key,env),now=nowIso(),rid=uuid(),after=await recordHash(b.value);
+    const a=auditStmt(actor,'setting',b.key,old?'updated':'created',rid,old?await recordHash(await decryptJson(old.value_ciphertext,old.value_iv,b.key,env)):null,after);
+    const mutation=old
+      ?env.DB.prepare(`UPDATE settings SET value_ciphertext=?1,value_iv=?2,encryption_version=?3,updated_by=?4,updated_at=?5,row_version=row_version+1 WHERE setting_key=?6 AND row_version=?7`)
+        .bind(enc.ciphertext,enc.iv,enc.version,actor.admin_id,now,b.key,b.rowVersion)
+      :env.DB.prepare(`INSERT INTO settings(setting_key,value_ciphertext,value_iv,encryption_version,updated_by,updated_at,row_version) VALUES(?1,?2,?3,?4,?5,?6,1)`)
+        .bind(b.key,enc.ciphertext,enc.iv,enc.version,actor.admin_id,now);
+    const auditConditional=env.DB.prepare(`INSERT INTO audit_log(id,admin_id,entity_type,entity_id,action,occurred_at,request_id,before_digest,after_digest)
+      SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9 WHERE EXISTS(SELECT 1 FROM settings WHERE setting_key=?4 AND row_version=?10 AND value_ciphertext=?11)`)
+      .bind(...a.args,b.rowVersion+1,enc.ciphertext);
+    await env.DB.batch([mutation,auditConditional]);
+    const saved=await env.DB.prepare('SELECT id FROM audit_log WHERE request_id=?1 AND entity_type=\'setting\'').bind(rid).first();
+    if(!saved) return json({error:'CONFLICT'},409,origin,env);
+    const current=await env.DB.prepare('SELECT row_version FROM settings WHERE setting_key=?1').bind(b.key).first();
+    return json({key:b.key,rowVersion:current.row_version,updatedAt:now},200,origin,env);
+  }
+  if(path==='/api/admins'&&req.method==='GET'){
+    if(actor.role!=='owner') return json({error:'FORBIDDEN'},403,origin,env);
+    const {results}=await env.DB.prepare('SELECT id,username,role,active,created_at,updated_at FROM admins ORDER BY username').all(); return json({items:results},200,origin,env);
+  }
+  if(path==='/api/admins'&&req.method==='POST'){
+    if(actor.role!=='owner') return json({error:'FORBIDDEN'},403,origin,env);
+    const b=await bodyJson(req),salt=unb64(b.salt||''),verifier=unb64(b.passwordVerifier||''),iterations=Number(b.iterations);
+    if(typeof b.username!=='string'||!b.username.trim()||b.username.length>120||salt.length!==16||verifier.length!==32||iterations!==KDF_ITERATIONS||!['owner','manager'].includes(b.role)) return json({error:'INVALID_ADMIN'},400,origin,env);
+    const id=uuid(),now=nowIso(),rid=uuid(),a=auditStmt(actor,'admin',id,'created',rid,null,await recordHash({username:b.username.trim(),role:b.role}));
+    await env.DB.batch([
+      env.DB.prepare(`INSERT INTO admins(id,username,password_salt,password_hash,password_algorithm,password_iterations,role,active,created_at,updated_at) VALUES(?1,?2,?3,?4,'PBKDF2-SHA256',?5,?6,1,?7,?7)`).bind(id,b.username.trim(),b.salt,b.passwordVerifier,iterations,b.role,now),
+      env.DB.prepare(a.sql).bind(...a.args)
+    ]);
+    return json({id,username:b.username.trim(),role:b.role,active:true,createdAt:now},201,origin,env);
+  }
+  if (path === '/api/plans' && req.method === 'GET') {
+    const { results } = await env.DB.prepare('SELECT id,name,amount_cents,billing_period,period_count,active,created_at,updated_at FROM plans ORDER BY active DESC,name').all();
+    return json({ items: results }, 200, origin, env);
+  }
+  const planMatch=path.match(/^\/api\/plans\/([0-9a-f-]{36})$/i);
+  if(planMatch&&req.method==='PATCH'){
+    const id=planMatch[1],b=await bodyJson(req),old=await env.DB.prepare('SELECT * FROM plans WHERE id=?1').bind(id).first();
+    if(!old)return json({error:'NOT_FOUND'},404,origin,env);
+    if(!Number.isSafeInteger(b.rowVersion)||Number(old.row_version)!==b.rowVersion)return json({error:'CONFLICT',rowVersion:old.row_version},409,origin,env);
+    const name=b.name===undefined?old.name:String(b.name).trim(),amount=b.amountCents===undefined?Number(old.amount_cents):b.amountCents;
+    if(b.active!==undefined&&typeof b.active!=='boolean')return json({error:'INVALID_PLAN'},400,origin,env);
+    const active=b.active===undefined?Number(old.active):Number(b.active);
+    if(!name||name.length>80||!cents(amount))return json({error:'INVALID_PLAN'},400,origin,env);
+    const now=nowIso(),rid=uuid(),before=await recordHash({name:old.name,amountCents:old.amount_cents,active:old.active});
+    const after=await recordHash({name,amountCents:amount,active});const a=auditStmt(actor,'plan',id,'updated',rid,before,after);
+    await env.DB.batch([
+      env.DB.prepare('UPDATE plans SET name=?1,amount_cents=?2,active=?3,updated_at=?4,row_version=row_version+1 WHERE id=?5 AND row_version=?6').bind(name,amount,active,now,id,b.rowVersion),
+      env.DB.prepare(`INSERT INTO audit_log(id,admin_id,entity_type,entity_id,action,occurred_at,request_id,before_digest,after_digest)
+        SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9 WHERE EXISTS(SELECT 1 FROM plans WHERE id=?4 AND row_version=?10 AND updated_at=?11)`)
+        .bind(...a.args,b.rowVersion+1,now)
+    ]);
+    const confirmed=await env.DB.prepare('SELECT row_version FROM audit_log WHERE request_id=?1').bind(rid).first();
+    if(!confirmed)return json({error:'CONFLICT'},409,origin,env);
+    return json({id,name,amountCents:amount,active:Boolean(active),rowVersion:b.rowVersion+1,updatedAt:now},200,origin,env);
+  }
+  if (path === '/api/plans' && req.method === 'POST') {
+    const b = await bodyJson(req), id = uuid(), now = nowIso(), requestId = uuid();
+    if (typeof b.name !== 'string' || !b.name.trim() || b.name.length > 80 || !cents(b.amountCents) || !['day','week','month','year','custom'].includes(b.billingPeriod) || !Number.isSafeInteger(b.periodCount || 1) || (b.periodCount || 1) < 1 || (b.periodCount || 1) > 365) return json({ error: 'INVALID_PLAN' }, 400, origin, env);
+    const record = { name: b.name.trim(), amount_cents: b.amountCents, billing_period: b.billingPeriod, period_count: b.periodCount || 1 };
+    const a = auditStmt(actor, 'plan', id, 'created', requestId, null, await recordHash(record));
+    await env.DB.batch([
+      env.DB.prepare(`INSERT INTO plans(id,name,amount_cents,billing_period,period_count,active,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,1,?6,?6)`)
+        .bind(id, record.name, record.amount_cents, record.billing_period, record.period_count, now),
+      env.DB.prepare(a.sql).bind(...a.args)
+    ]);
+    return json({ id, ...record, active: true }, 201, origin, env);
+  }
+  if (path === '/api/memberships' && req.method === 'GET') {
+    const studentId=String(url.searchParams.get('studentId')||'');
+    const {results}=await env.DB.prepare(`SELECT id,student_id,plan_id,plan_name_snapshot,price_cents_snapshot,billing_period_snapshot,starts_on,ends_on,next_due_on,status,legacy_id,created_at,updated_at,row_version
+      FROM memberships WHERE (?1='' OR student_id=?1) ORDER BY created_at DESC LIMIT 100`).bind(studentId).all();
+    return json({items:results},200,origin,env);
+  }
+  if (path === '/api/memberships' && req.method === 'POST') {
+    const b = await bodyJson(req), id = uuid(), now = nowIso(), requestId = uuid();
+    if (typeof b.studentId !== 'string' || !/^[0-9a-f-]{36}$/i.test(b.studentId) || (b.planId != null && !/^[0-9a-f-]{36}$/i.test(b.planId)) || (b.startsOn && !validDate(b.startsOn)) || (b.nextDueOn && !validDate(b.nextDueOn))) return json({ error: 'INVALID_MEMBERSHIP' }, 400, origin, env);
+    const student = await env.DB.prepare("SELECT id FROM students WHERE id=?1 AND lifecycle_status='active'").bind(b.studentId).first();
+    if (!student) return json({ error: 'STUDENT_NOT_FOUND' }, 404, origin, env);
+    let planNameSnapshot,priceCents,billingPeriod;
+    if(b.planId){
+      const plan=await env.DB.prepare('SELECT id,name,amount_cents,billing_period,active FROM plans WHERE id=?1').bind(b.planId).first();
+      if(!plan||Number(plan.active)!==1) return json({ error: 'ACTIVE_PLAN_NOT_FOUND' }, 404, origin, env);
+      planNameSnapshot=plan.name;priceCents=Number(plan.amount_cents);billingPeriod=plan.billing_period;
+    }else{
+      if(typeof b.planNameSnapshot!=='string'||!b.planNameSnapshot.trim()||!cents(b.priceCents)||!['day','week','month','year','custom'].includes(b.billingPeriod)) return json({error:'INVALID_MEMBERSHIP'},400,origin,env);
+      planNameSnapshot=b.planNameSnapshot.trim();priceCents=b.priceCents;billingPeriod=b.billingPeriod;
+    }
+    const record = { studentId: b.studentId, planId: b.planId || null, priceCents, startsOn: b.startsOn || null, nextDueOn: b.nextDueOn || null };
+    const a = auditStmt(actor, 'membership', id, 'created', requestId, null, await recordHash(record));
+    await env.DB.batch([
+      env.DB.prepare(`INSERT INTO memberships(id,student_id,plan_id,plan_name_snapshot,price_cents_snapshot,billing_period_snapshot,starts_on,ends_on,next_due_on,status,created_at,updated_at)
+        VALUES(?1,?2,?3,?4,?5,?6,?7,NULL,?8,'active',?9,?9)`)
+        .bind(id,b.studentId,b.planId||null,planNameSnapshot,priceCents,billingPeriod,b.startsOn||null,b.nextDueOn||null,now),
+      env.DB.prepare(a.sql).bind(...a.args)
+    ]);
+    return json({ id, ...record, status: 'active', createdAt: now }, 201, origin, env);
+  }
+  if (path === '/api/charges' && req.method === 'GET') {
+    const {results}=await env.DB.prepare(`SELECT id,membership_id,period_key,due_on,amount_cents,status,created_at,updated_at FROM monthly_charges ORDER BY due_on DESC LIMIT 100`).all();
+    return json({items:results},200,origin,env);
+  }
+  if (path === '/api/charges' && req.method === 'POST') {
+    const b = await bodyJson(req), id = uuid(), now = nowIso(), requestId = uuid();
+    if (typeof b.membershipId !== 'string' || !/^[0-9a-f-]{36}$/i.test(b.membershipId) || typeof b.periodKey !== 'string' || !/^(\d{4}-\d{2}|custom:[A-Za-z0-9._:-]{1,80})$/.test(b.periodKey) || !validDate(b.dueOn) || !cents(b.amountCents)) return json({ error: 'INVALID_CHARGE' }, 400, origin, env);
+    const membership=await env.DB.prepare("SELECT id,price_cents_snapshot FROM memberships WHERE id=?1 AND status='active'").bind(b.membershipId).first();
+    if (!membership) return json({ error: 'MEMBERSHIP_NOT_FOUND' }, 404, origin, env);
+    const amountCents=b.amountCents===undefined?Number(membership.price_cents_snapshot):b.amountCents;
+    if(!Number.isSafeInteger(amountCents)||amountCents<0||amountCents!==Number(membership.price_cents_snapshot)) return json({error:'CHARGE_AMOUNT_MUST_MATCH_MEMBERSHIP_PRICE'},409,origin,env);
+    const a = auditStmt(actor, 'monthly_charge', id, 'created', requestId, null, await recordHash({ membershipId: b.membershipId, periodKey: b.periodKey, dueOn: b.dueOn, amountCents }));
+    await env.DB.batch([
+      env.DB.prepare(`INSERT INTO monthly_charges(id,membership_id,period_key,due_on,amount_cents,status,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,'open',?6,?6)`)
+        .bind(id,b.membershipId,b.periodKey,b.dueOn,amountCents,now),
+      env.DB.prepare(a.sql).bind(...a.args)
+    ]);
+    return json({ id, membershipId: b.membershipId, periodKey: b.periodKey, dueOn: b.dueOn, amountCents: b.amountCents, status: 'open' }, 201, origin, env);
+  }
+
+  if (path === '/api/students' && req.method === 'GET') {
+    const limit = Math.max(1, Math.min(100, Number(url.searchParams.get('limit')) || 50));
+    const offset = Math.max(0, Number(url.searchParams.get('offset')) || 0);
+    const { results } = await env.DB.prepare('SELECT * FROM students WHERE lifecycle_status != \'archived\' ORDER BY updated_at DESC LIMIT ?1 OFFSET ?2').bind(limit, offset).all();
+    const items = [];
+    for (const r of results) items.push({ id: r.id, legacyId: r.legacy_id, status: r.lifecycle_status, rowVersion: r.row_version, createdAt: r.created_at, updatedAt: r.updated_at, ...await decryptJson(r.private_data_ciphertext, r.private_data_iv, r.id, env) });
+    return json({ items, limit, offset }, 200, origin, env);
+  }
+  if (path === '/api/students' && req.method === 'POST') {
+    const b = await bodyJson(req), id = uuid(), requestId = uuid();
+    if (!b.data || typeof b.data !== 'object' || Array.isArray(b.data) || typeof b.data.name !== 'string' || !b.data.name.trim() || b.data.name.length > 120 || (b.data.email && (typeof b.data.email!=='string' || b.data.email.length>254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(b.data.email))) || (b.data.phone && (typeof b.data.phone!=='string' || b.data.phone.length>30))) return json({ error: 'INVALID_STUDENT' }, 400, origin, env);
+    const enc = await encryptJson(b.data, id, env), now = nowIso(), after = await recordHash(b.data);
+    const a = auditStmt(actor, 'student', id, 'created', requestId, null, after);
+    await env.DB.batch([
+      env.DB.prepare(`INSERT INTO students(id,lifecycle_status,private_data_ciphertext,private_data_iv,encryption_version,created_at,updated_at)
+        VALUES(?1,'active',?2,?3,?4,?5,?5)`).bind(id, enc.ciphertext, enc.iv, enc.version, now),
+      env.DB.prepare(a.sql).bind(...a.args)
+    ]);
+    return json({ id, rowVersion: 1, savedAt: now }, 201, origin, env);
+  }
+  const studentMatch = path.match(/^\/api\/students\/([0-9a-f-]{36})$/i);
+  if (studentMatch && req.method === 'PATCH') {
+    const id = studentMatch[1], b = await bodyJson(req), old = await env.DB.prepare('SELECT * FROM students WHERE id=?1').bind(id).first();
+    if (!old) return json({ error: 'NOT_FOUND' }, 404, origin, env);
+    if (!Number.isSafeInteger(b.rowVersion) || Number(old.row_version) !== b.rowVersion) return json({ error: 'CONFLICT', rowVersion: old.row_version }, 409, origin, env);
+    if (!b.data || typeof b.data !== 'object' || Array.isArray(b.data) || (b.lifecycleStatus!==undefined&&!['active','inactive','archived'].includes(b.lifecycleStatus))) return json({ error: 'INVALID_STUDENT' }, 400, origin, env);
+    const previous = await decryptJson(old.private_data_ciphertext, old.private_data_iv, id, env), merged = { ...previous, ...b.data };
+    const enc = await encryptJson(merged, id, env), now = nowIso(), before = await recordHash({data:previous,lifecycleStatus:old.lifecycle_status}), after = await recordHash({data:merged,lifecycleStatus:b.lifecycleStatus||old.lifecycle_status}), requestId = uuid();
+    const upd = env.DB.prepare(`UPDATE students SET private_data_ciphertext=?1,private_data_iv=?2,encryption_version=?3,lifecycle_status=?4,updated_at=?5,row_version=row_version+1
+      WHERE id=?6 AND row_version=?7`).bind(enc.ciphertext, enc.iv, enc.version, b.lifecycleStatus||old.lifecycle_status, now, id, b.rowVersion);
+    const a = auditStmt(actor, 'student', id, 'updated', requestId, before, after);
+    const auditOnlyIfUpdated = env.DB.prepare(`INSERT INTO audit_log(id,admin_id,entity_type,entity_id,action,occurred_at,request_id,before_digest,after_digest)
+      SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9 WHERE EXISTS(SELECT 1 FROM students WHERE id=?4 AND row_version=?10 AND updated_at=?11 AND private_data_ciphertext=?12)`)
+      .bind(...a.args, b.rowVersion + 1, now, enc.ciphertext);
+    await env.DB.batch([upd, auditOnlyIfUpdated]);
+    const verified = await env.DB.prepare("SELECT id FROM audit_log WHERE request_id=?1 AND entity_type='student' AND entity_id=?2").bind(requestId,id).first();
+    if (!verified) return json({ error: 'CONFLICT' }, 409, origin, env);
+    return json({ id, rowVersion: b.rowVersion + 1, savedAt: now }, 200, origin, env);
+  }
+  if (studentMatch && req.method === 'GET') {
+    const id = studentMatch[1], r = await env.DB.prepare('SELECT * FROM students WHERE id=?1').bind(id).first();
+    if (!r) return json({ error: 'NOT_FOUND' }, 404, origin, env);
+    return json({ id, status: r.lifecycle_status, rowVersion: r.row_version, ...await decryptJson(r.private_data_ciphertext, r.private_data_iv, id, env) }, 200, origin, env);
+  }
+
+  if (path === '/api/payments' && req.method === 'POST') {
+    const b = await bodyJson(req), key = String(req.headers.get('Idempotency-Key') || b.idempotencyKey || '');
+    if (!/^[A-Za-z0-9._:-]{16,160}$/.test(key) || !/^[0-9a-f-]{36}$/i.test(String(b.studentId || '')) || !Number.isSafeInteger(b.amountCents) || b.amountCents <= 0 || !['pix','cash','card','transfer','other'].includes(b.method) || typeof b.receivedAt!=='string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/.test(b.receivedAt) || Number.isNaN(Date.parse(b.receivedAt)) || (b.externalReference!==undefined&&String(b.externalReference).length>200)) return json({ error: 'INVALID_PAYMENT' }, 400, origin, env);
+    const prior = await env.DB.prepare('SELECT id,student_id,amount_cents,received_at,method FROM payments WHERE idempotency_key=?1').bind(key).first();
+    if (prior) {
+      const same = prior.student_id === b.studentId && Number(prior.amount_cents) === b.amountCents && prior.received_at === b.receivedAt && prior.method === b.method;
+      if (!same) return json({ error: 'IDEMPOTENCY_KEY_REUSED' }, 409, origin, env);
+      return json({ id: prior.id, duplicate: true, amountCents: prior.amount_cents, receivedAt: prior.received_at }, 200, origin, env);
+    }
+    const student = await env.DB.prepare('SELECT id FROM students WHERE id=?1 AND lifecycle_status=\'active\'').bind(b.studentId).first();
+    if (!student) return json({ error: 'STUDENT_NOT_FOUND' }, 404, origin, env);
+    const id = uuid(), now = nowIso(), requestId = uuid(), notes = b.notes ? await encryptJson({ notes: String(b.notes).slice(0, 1000) }, id, env) : null;
+    const p = env.DB.prepare(`INSERT INTO payments(id,student_id,membership_id,amount_cents,currency,received_at,method,status,idempotency_key,external_reference,notes_ciphertext,recorded_by,created_at,updated_at)
+      VALUES(?1,?2,NULL,?3,'BRL',?4,?5,'received',?6,?7,?8,?9,?10,?10) ON CONFLICT(idempotency_key) DO NOTHING`)
+      .bind(id, b.studentId, b.amountCents, b.receivedAt, b.method, key, b.externalReference || null, notes ? JSON.stringify(notes) : null, actor.admin_id, now);
+    const a = auditStmt(actor, 'payment', id, 'received', requestId, null, await recordHash({ id, studentId: b.studentId, amountCents: b.amountCents, receivedAt: b.receivedAt, method: b.method }));
+    const auditNewPayment = env.DB.prepare(`INSERT INTO audit_log(id,admin_id,entity_type,entity_id,action,occurred_at,request_id,before_digest,after_digest)
+      SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9 WHERE EXISTS(SELECT 1 FROM payments WHERE id=?10)`)
+      .bind(...a.args, id);
+    await env.DB.batch([p, auditNewPayment]);
+    const saved = await env.DB.prepare('SELECT id,student_id,amount_cents,received_at,method FROM payments WHERE idempotency_key=?1').bind(key).first();
+    if (!saved) return json({ error: 'PAYMENT_WRITE_FAILED' }, 409, origin, env);
+    const duplicate=saved.id!==id;
+    if(duplicate&&(saved.student_id!==b.studentId||Number(saved.amount_cents)!==b.amountCents||saved.received_at!==b.receivedAt||saved.method!==b.method)) return json({error:'IDEMPOTENCY_KEY_REUSED'},409,origin,env);
+    return json({ id: saved.id, duplicate, amountCents: saved.amount_cents, receivedAt: saved.received_at }, duplicate ? 200 : 201, origin, env);
+  }
+  const allocationMatch = path.match(/^\/api\/payments\/([0-9a-f-]{36})\/allocations$/i);
+  if (allocationMatch && req.method === 'POST') {
+    const paymentId = allocationMatch[1], b = await bodyJson(req), chargeId = String(b.chargeId || ''), idem = String(req.headers.get('Idempotency-Key') || b.idempotencyKey || '');
+    if (!/^[0-9a-f-]{36}$/i.test(chargeId) || !Number.isSafeInteger(b.amountCents) || b.amountCents <= 0 || !/^[A-Za-z0-9._:-]{16,160}$/.test(idem)) return json({ error: 'INVALID_ALLOCATION' }, 400, origin, env);
+    const priorAllocation = await env.DB.prepare('SELECT id,payment_id,charge_id,amount_cents FROM payment_allocations WHERE idempotency_key=?1').bind(idem).first();
+    if (priorAllocation) {
+      if (priorAllocation.payment_id !== paymentId || priorAllocation.charge_id !== chargeId || Number(priorAllocation.amount_cents) !== b.amountCents) return json({ error: 'IDEMPOTENCY_KEY_REUSED' }, 409, origin, env);
+      return json({ id: priorAllocation.id, paymentId, chargeId, amountCents: b.amountCents, duplicate: true }, 200, origin, env);
+    }
+    const duplicatePair = await env.DB.prepare('SELECT id,amount_cents FROM payment_allocations WHERE payment_id=?1 AND charge_id=?2').bind(paymentId,chargeId).first();
+    if (duplicatePair) return json({ error: 'ALLOCATION_ALREADY_EXISTS' }, 409, origin, env);
+    const payment = await env.DB.prepare('SELECT id,student_id FROM payments WHERE id=?1').bind(paymentId).first();
+    const charge = await env.DB.prepare('SELECT c.id,m.student_id FROM monthly_charges c JOIN memberships m ON m.id=c.membership_id WHERE c.id=?1').bind(chargeId).first();
+    if (!payment || !charge) return json({ error: 'PAYMENT_OR_CHARGE_NOT_FOUND' }, 404, origin, env);
+    if (payment.student_id !== charge.student_id) return json({ error: 'STUDENT_MISMATCH' }, 409, origin, env);
+    const id = uuid(), now = nowIso(), requestId = uuid();
+    const a = auditStmt(actor, 'payment_allocation', id, 'created', requestId, null, await recordHash({ paymentId, chargeId, amountCents: b.amountCents }));
+    await env.DB.batch([
+      env.DB.prepare('INSERT INTO payment_allocations(id,payment_id,charge_id,amount_cents,idempotency_key,created_at) VALUES(?1,?2,?3,?4,?5,?6)')
+        .bind(id,paymentId,chargeId,b.amountCents,idem,now),
+      env.DB.prepare(`UPDATE monthly_charges SET status=CASE
+        WHEN (SELECT COALESCE(SUM(amount_cents),0) FROM payment_allocations WHERE charge_id=?1)>=amount_cents THEN 'paid'
+        WHEN (SELECT COALESCE(SUM(amount_cents),0) FROM payment_allocations WHERE charge_id=?1)>0 THEN 'partial' ELSE 'open' END, updated_at=?2 WHERE id=?1`).bind(chargeId,now),
+      env.DB.prepare(a.sql).bind(...a.args)
+    ]);
+    return json({ id, paymentId, chargeId, amountCents: b.amountCents }, 201, origin, env);
+  }
+
+  const reversalMatch = path.match(/^\/api\/payments\/([0-9a-f-]{36})\/reversals$/i);
+  if (reversalMatch && req.method === 'POST') {
+    const paymentId = reversalMatch[1], b = await bodyJson(req), key = String(req.headers.get('Idempotency-Key') || b.idempotencyKey || '');
+    if (!/^[A-Za-z0-9._:-]{16,160}$/.test(key) || !Number.isSafeInteger(b.amountCents) || b.amountCents <= 0 || typeof b.reason !== 'string' || !b.reason.trim()) return json({ error: 'INVALID_REVERSAL' }, 400, origin, env);
+    const payment = await env.DB.prepare('SELECT id,student_id,amount_cents FROM payments WHERE id=?1').bind(paymentId).first();
+    if (!payment) return json({ error: 'NOT_FOUND' }, 404, origin, env);
+    const allocationItems=Array.isArray(b.allocations)?b.allocations:[];
+    if(allocationItems.length>50||allocationItems.some(x=>!x||!/^[0-9a-f-]{36}$/i.test(String(x.allocationId||''))||!Number.isSafeInteger(x.amountCents)||x.amountCents<=0)) return json({error:'INVALID_REVERSAL_ALLOCATIONS'},400,origin,env);
+    const reversedAt=b.reversedAt||nowIso();
+    if(typeof reversedAt!=='string'||!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/.test(reversedAt)||Number.isNaN(Date.parse(reversedAt))) return json({error:'INVALID_REVERSAL_DATE'},400,origin,env);
+    const canonicalAllocations=allocationItems.map(x=>({allocationId:x.allocationId,amountCents:x.amountCents})).sort((a,b)=>a.allocationId.localeCompare(b.allocationId));
+    const requestDigest=await recordHash({paymentId,amountCents:b.amountCents,reversedAt,reason:b.reason.trim(),allocations:canonicalAllocations});
+    const prior = await env.DB.prepare('SELECT id,payment_id,amount_cents,reversed_at,request_digest FROM payment_reversals WHERE idempotency_key=?1').bind(key).first();
+    if (prior) {
+      if(prior.payment_id!==paymentId||Number(prior.amount_cents)!==b.amountCents||prior.request_digest!==requestDigest) return json({error:'IDEMPOTENCY_KEY_REUSED'},409,origin,env);
+      return json({ id: prior.id, paymentId: prior.payment_id, amountCents: prior.amount_cents, reversedAt: prior.reversed_at, duplicate: true }, 200, origin, env);
+    }
+    const allocatedReversal=canonicalAllocations.reduce((sum,x)=>sum+x.amountCents,0);
+    if(allocatedReversal>b.amountCents) return json({error:'REVERSAL_ALLOCATION_EXCEEDS_AMOUNT'},400,origin,env);
+    const sum = await env.DB.prepare('SELECT COALESCE(SUM(amount_cents),0) AS total FROM payment_reversals WHERE payment_id=?1').bind(paymentId).first();
+    if (Number(sum.total) + b.amountCents > Number(payment.amount_cents)) return json({ error: 'REVERSAL_EXCEEDS_NET_PAYMENT' }, 409, origin, env);
+    const checked=[];
+    for(const item of canonicalAllocations){
+      const alloc=await env.DB.prepare('SELECT id,charge_id,amount_cents FROM payment_allocations WHERE id=?1 AND payment_id=?2').bind(item.allocationId,paymentId).first();
+      if(!alloc) return json({error:'ALLOCATION_NOT_FOUND_FOR_PAYMENT'},404,origin,env);
+      const previous=await env.DB.prepare('SELECT COALESCE(SUM(amount_cents),0) AS total FROM payment_allocation_reversals WHERE allocation_id=?1').bind(item.allocationId).first();
+      if(Number(previous.total)+item.amountCents>Number(alloc.amount_cents)) return json({error:'ALLOCATION_OVER_REVERSED'},409,origin,env);
+      checked.push({...item,chargeId:alloc.charge_id});
+    }
+    const id = uuid(), now = nowIso(), requestId = uuid();
+    const reason = await encryptJson({ reason: b.reason.trim().slice(0, 500) }, id, env);
+    const statements=[env.DB.prepare(`INSERT INTO payment_reversals(id,payment_id,amount_cents,reversed_at,reason_ciphertext,request_digest,idempotency_key,recorded_by,created_at)
+      VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT(idempotency_key) DO NOTHING`).bind(id,paymentId,b.amountCents,reversedAt,JSON.stringify(reason),requestDigest,key,actor.admin_id,now)];
+    for(const item of checked) statements.push(env.DB.prepare(`INSERT INTO payment_allocation_reversals(id,reversal_id,allocation_id,amount_cents,idempotency_key,created_at)
+      VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(idempotency_key) DO NOTHING`).bind(uuid(),id,item.allocationId,item.amountCents,`${key}:${item.allocationId}`,now));
+    const a = auditStmt(actor, 'payment', paymentId, 'reversed', requestId, null, await recordHash({ reversalId: id, amountCents: b.amountCents, reversedAt, allocations:canonicalAllocations }));
+    statements.push(env.DB.prepare(`INSERT INTO audit_log(id,admin_id,entity_type,entity_id,action,occurred_at,request_id,before_digest,after_digest)
+      SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9 WHERE EXISTS(SELECT 1 FROM payment_reversals WHERE id=?10)`).bind(...a.args,id));
+    for(const chargeId of [...new Set(checked.map(x=>x.chargeId))]) statements.push(env.DB.prepare(`UPDATE monthly_charges SET status=CASE
+      WHEN (SELECT COALESCE(SUM(a.amount_cents),0)-COALESCE((SELECT SUM(ar.amount_cents) FROM payment_allocation_reversals ar JOIN payment_allocations a2 ON a2.id=ar.allocation_id WHERE a2.charge_id=?1),0) FROM payment_allocations a WHERE a.charge_id=?1)>=amount_cents THEN 'paid'
+      WHEN (SELECT COALESCE(SUM(a.amount_cents),0)-COALESCE((SELECT SUM(ar.amount_cents) FROM payment_allocation_reversals ar JOIN payment_allocations a2 ON a2.id=ar.allocation_id WHERE a2.charge_id=?1),0) FROM payment_allocations a WHERE a.charge_id=?1)>0 THEN 'partial' ELSE 'open' END,updated_at=?2 WHERE id=?1`).bind(chargeId,now));
+    await env.DB.batch(statements);
+    const saved = await env.DB.prepare('SELECT id,payment_id,amount_cents,reversed_at,request_digest FROM payment_reversals WHERE idempotency_key=?1').bind(key).first();
+    if(!saved||saved.request_digest!==requestDigest) return json({error:'IDEMPOTENCY_KEY_REUSED'},409,origin,env);
+    return json({ id: saved.id, paymentId: saved.payment_id, amountCents: saved.amount_cents, reversedAt: saved.reversed_at, duplicate: saved.id !== id }, saved.id === id ? 201 : 200, origin, env);
+  }
+  if (path === '/api/payments' && req.method === 'GET') {
+    const limit = Math.max(1, Math.min(100, Number(url.searchParams.get('limit')) || 50)), offset = Math.max(0, Number(url.searchParams.get('offset')) || 0);
+    const { results } = await env.DB.prepare(`SELECT p.id,p.student_id,p.amount_cents,p.received_at,p.method,p.status,p.external_reference,
+      COALESCE((SELECT SUM(r.amount_cents) FROM payment_reversals r WHERE r.payment_id=p.id),0) AS reversed_cents
+      FROM payments p ORDER BY p.received_at DESC LIMIT ?1 OFFSET ?2`).bind(limit, offset).all();
+    return json({ items: results.map(p => ({ ...p, net_received_cents: p.amount_cents - p.reversed_cents })), limit, offset }, 200, origin, env);
+  }
+
+  return json({ error: 'NOT_FOUND' }, 404, origin, env);
+}
+
+export default {
+  async fetch(request, env) {
+    try { return await route(request, env); }
+    catch (error) {
+      const known = ['PAYLOAD_TOO_LARGE', 'INVALID_JSON'].includes(error?.message);
+      // Do not log request bodies, secrets, student data, or cryptographic material.
+      return json({ error: known ? error.message : 'INTERNAL_ERROR' }, known ? 400 : 500, request.headers.get('Origin') || '', env);
+    }
+  }
+};
