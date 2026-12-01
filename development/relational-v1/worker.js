@@ -471,6 +471,29 @@ async function route(req, env) {
     ]);
     return json({ id, ...record, status: 'active', createdAt: now,rowVersion:1 }, 201, origin, env);
   }
+  const membershipRenewMatch=path.match(/^\/api\/memberships\/([0-9a-f-]{36})\/renew$/i);
+  if(membershipRenewMatch&&req.method==='POST'){
+    const oldId=membershipRenewMatch[1],b=await bodyJson(req),old=await env.DB.prepare('SELECT * FROM memberships WHERE id=?1').bind(oldId).first();
+    if(!old)return json({error:'NOT_FOUND'},404,origin,env);
+    if(old.status!=='active')return json({error:'MEMBERSHIP_NOT_ACTIVE'},409,origin,env);
+    if(!Number.isSafeInteger(b.rowVersion)||Number(old.row_version)!==b.rowVersion)return json({error:'CONFLICT',rowVersion:Number(old.row_version)},409,origin,env);
+    if(typeof b.planId!=='string'||!/^[0-9a-f-]{36}$/i.test(b.planId)||(b.startsOn&&!validDate(b.startsOn))||(b.nextDueOn&&!validDate(b.nextDueOn)))return json({error:'INVALID_MEMBERSHIP'},400,origin,env);
+    const today=nowIso().slice(0,10),plan=await env.DB.prepare('SELECT id,name,amount_cents,billing_period,period_count,valid_from,valid_until,active FROM plans WHERE id=?1').bind(b.planId).first();
+    if(!plan||Number(plan.active)!==1||(plan.valid_from&&plan.valid_from>today)||(plan.valid_until&&plan.valid_until<today))return json({error:'PLAN_NOT_AVAILABLE'},409,origin,env);
+    const id=uuid(),now=nowIso(),rid=uuid(),newRecord={studentId:old.student_id,planId:plan.id,planNameSnapshot:plan.name,priceCents:Number(plan.amount_cents),billingPeriod:plan.billing_period,periodCountSnapshot:Number(plan.period_count),startsOn:b.startsOn||null,nextDueOn:b.nextDueOn||null};
+    const before=await recordHash({planId:old.plan_id,planName:old.plan_name_snapshot,priceCents:old.price_cents_snapshot,billingPeriod:old.billing_period_snapshot,periodCount:old.period_count_snapshot,nextDueOn:old.next_due_on,status:old.status},env),after=await recordHash({...newRecord,status:'ended',replacedBy:id},env),createdDigest=await recordHash(newRecord,env);
+    const endedAudit=auditStmt(actor,'membership',oldId,'renewed_replaced',rid,before,after),createdAudit=auditStmt(actor,'membership',id,'created_by_renewal',uuid(),null,createdDigest);
+    await env.DB.batch([
+      env.DB.prepare("UPDATE memberships SET status='ended',updated_at=?1,row_version=row_version+1 WHERE id=?2 AND status='active' AND row_version=?3").bind(now,oldId,b.rowVersion),
+      env.DB.prepare(`INSERT INTO memberships(id,student_id,plan_id,plan_name_snapshot,price_cents_snapshot,billing_period_snapshot,period_count_snapshot,starts_on,ends_on,next_due_on,status,created_at,updated_at)
+        SELECT ?1,?2,?3,?4,?5,?6,?7,?8,NULL,?9,'active',?10,?10 WHERE EXISTS(SELECT 1 FROM memberships WHERE id=?11 AND status='ended' AND row_version=?12 AND updated_at=?10)`).bind(id,old.student_id,plan.id,plan.name,Number(plan.amount_cents),plan.billing_period,Number(plan.period_count),b.startsOn||null,b.nextDueOn||null,now,oldId,b.rowVersion+1),
+      env.DB.prepare(`INSERT INTO audit_log(id,admin_id,entity_type,entity_id,action,occurred_at,request_id,before_digest,after_digest) SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9 WHERE EXISTS(SELECT 1 FROM memberships WHERE id=?4 AND status='ended' AND row_version=?10 AND updated_at=?6)`).bind(...endedAudit.args,b.rowVersion+1),
+      env.DB.prepare(`INSERT INTO audit_log(id,admin_id,entity_type,entity_id,action,occurred_at,request_id,before_digest,after_digest) SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9 WHERE EXISTS(SELECT 1 FROM memberships WHERE id=?4 AND status='active' AND created_at=?6)`).bind(...createdAudit.args)
+    ]);
+    const [ended,created]=await Promise.all([env.DB.prepare('SELECT id,status,row_version FROM memberships WHERE id=?1').bind(oldId).first(),env.DB.prepare('SELECT id,status,plan_id,plan_name_snapshot,price_cents_snapshot,billing_period_snapshot,period_count_snapshot,starts_on,next_due_on,row_version FROM memberships WHERE id=?1').bind(id).first()]);
+    if(!ended||ended.status!=='ended'||Number(ended.row_version)!==Number(old.row_version)+1||!created)return json({error:'CONFLICT'},409,origin,env);
+    return json({id:created.id,replacedMembershipId:oldId,studentId:old.student_id,planId:created.plan_id,planNameSnapshot:created.plan_name_snapshot,priceCents:Number(created.price_cents_snapshot),billingPeriod:created.billing_period_snapshot,periodCountSnapshot:Number(created.period_count_snapshot),startsOn:created.starts_on,nextDueOn:created.next_due_on,status:created.status,rowVersion:Number(created.row_version)},201,origin,env);
+  }
   const membershipMatch=path.match(/^\/api\/memberships\/([0-9a-f-]{36})$/i);
   if(membershipMatch&&req.method==='PATCH'){
     const id=membershipMatch[1],b=await bodyJson(req),old=await env.DB.prepare('SELECT * FROM memberships WHERE id=?1').bind(id).first();
