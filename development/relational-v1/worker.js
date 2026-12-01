@@ -458,10 +458,10 @@ async function route(req, env) {
       env.DB.prepare('INSERT INTO payment_allocations(id,payment_id,charge_id,amount_cents,idempotency_key,created_at) VALUES(?1,?2,?3,?4,?5,?6)')
         .bind(id,paymentId,chargeId,b.amountCents,idem,now),
       env.DB.prepare(`UPDATE monthly_charges SET status=CASE
-        WHEN (SELECT COALESCE(SUM(amount_cents),0) FROM payment_allocations WHERE charge_id=?1)
-           - (SELECT COALESCE(SUM(amount_cents),0) FROM payment_allocation_reversals ar JOIN payment_allocations a ON a.id=ar.allocation_id WHERE a.charge_id=?1)>=monthly_charges.amount_cents THEN 'paid'
-        WHEN (SELECT COALESCE(SUM(amount_cents),0) FROM payment_allocations WHERE charge_id=?1)
-           - (SELECT COALESCE(SUM(amount_cents),0) FROM payment_allocation_reversals ar JOIN payment_allocations a ON a.id=ar.allocation_id WHERE a.charge_id=?1)>0 THEN 'partial' ELSE 'open' END, updated_at=?2 WHERE id=?1`).bind(chargeId,now),
+        WHEN (SELECT COALESCE(SUM(pa.amount_cents),0) FROM payment_allocations pa WHERE pa.charge_id=?1)
+           - (SELECT COALESCE(SUM(ar.amount_cents),0) FROM payment_allocation_reversals ar JOIN payment_allocations pa ON pa.id=ar.allocation_id WHERE pa.charge_id=?1)>=monthly_charges.amount_cents THEN 'paid'
+        WHEN (SELECT COALESCE(SUM(pa.amount_cents),0) FROM payment_allocations pa WHERE pa.charge_id=?1)
+           - (SELECT COALESCE(SUM(ar.amount_cents),0) FROM payment_allocation_reversals ar JOIN payment_allocations pa ON pa.id=ar.allocation_id WHERE pa.charge_id=?1)>0 THEN 'partial' ELSE 'open' END, updated_at=?2 WHERE id=?1`).bind(chargeId,now),
       env.DB.prepare(a.sql).bind(...a.args)
     ]);
     return json({ id, paymentId, chargeId, amountCents: b.amountCents }, 201, origin, env);
@@ -506,8 +506,8 @@ async function route(req, env) {
     statements.push(env.DB.prepare(`INSERT INTO audit_log(id,admin_id,entity_type,entity_id,action,occurred_at,request_id,before_digest,after_digest)
       SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9 WHERE EXISTS(SELECT 1 FROM payment_reversals WHERE id=?10)`).bind(...a.args,id));
     for(const chargeId of [...new Set(checked.map(x=>x.chargeId))]) statements.push(env.DB.prepare(`UPDATE monthly_charges SET status=CASE
-      WHEN (SELECT COALESCE(SUM(a.amount_cents),0)-COALESCE((SELECT SUM(ar.amount_cents) FROM payment_allocation_reversals ar JOIN payment_allocations a2 ON a2.id=ar.allocation_id WHERE a2.charge_id=?1),0) FROM payment_allocations a WHERE a.charge_id=?1)>=monthly_charges.amount_cents THEN 'paid'
-      WHEN (SELECT COALESCE(SUM(a.amount_cents),0)-COALESCE((SELECT SUM(ar.amount_cents) FROM payment_allocation_reversals ar JOIN payment_allocations a2 ON a2.id=ar.allocation_id WHERE a2.charge_id=?1),0) FROM payment_allocations a WHERE a.charge_id=?1)>0 THEN 'partial' ELSE 'open' END,updated_at=?2 WHERE id=?1`).bind(chargeId,now));
+      WHEN (SELECT COALESCE(SUM(pa.amount_cents),0)-COALESCE((SELECT SUM(ar.amount_cents) FROM payment_allocation_reversals ar JOIN payment_allocations pa2 ON pa2.id=ar.allocation_id WHERE pa2.charge_id=?1),0) FROM payment_allocations pa WHERE pa.charge_id=?1)>=monthly_charges.amount_cents THEN 'paid'
+      WHEN (SELECT COALESCE(SUM(pa.amount_cents),0)-COALESCE((SELECT SUM(ar.amount_cents) FROM payment_allocation_reversals ar JOIN payment_allocations pa2 ON pa2.id=ar.allocation_id WHERE pa2.charge_id=?1),0) FROM payment_allocations pa WHERE pa.charge_id=?1)>0 THEN 'partial' ELSE 'open' END,updated_at=?2 WHERE id=?1`).bind(chargeId,now));
     await env.DB.batch(statements);
     const saved = await env.DB.prepare('SELECT id,payment_id,amount_cents,reversed_at,request_digest FROM payment_reversals WHERE idempotency_key=?1').bind(key).first();
     if(!saved||saved.request_digest!==requestDigest) return json({error:'IDEMPOTENCY_KEY_REUSED'},409,origin,env);

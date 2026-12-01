@@ -15,7 +15,9 @@ try:
   out=[]
   try:
    con.execute('BEGIN IMMEDIATE')
-   for item in payload['statements']: out.append(run(item['sql'],item.get('args',[])))
+   for i,item in enumerate(payload['statements']):
+    try: out.append(run(item['sql'],item.get('args',[])))
+    except Exception as e: raise RuntimeError(f"BATCH_STATEMENT_{i}: {e}; SQL={item['sql']}")
    con.commit()
   except Exception:
    con.rollback(); raise
