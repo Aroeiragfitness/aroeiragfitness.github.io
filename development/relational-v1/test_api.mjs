@@ -166,7 +166,9 @@ let renewed;
 globalThis.fetch=async(url,opts={})=>{const req=new Request(String(url),opts);const h=new Headers(req.headers);h.set('Origin',env.ALLOWED_ORIGIN);return worker.fetch(new Request(req,{headers:h}),env)};
 try{renewed=await loginWithChallenge(base,'owner',password)}finally{globalThis.fetch=originalFetch}
 const after=await call('/api/auth/logout',{method:'POST',token:renewed.token});assert.equal(after.status,200);assert.equal((await call('/api/me',{token:renewed.token})).status,401);report.tests.push('logout revokes session');
-for(let i=0;i<8;i++){const limited=await call('/api/auth/challenge',{method:'POST',body:{username:`rate-limit-synthetic-${i}`}});assert.equal(limited.status,200);}
-assert.equal((await call('/api/auth/challenge',{method:'POST',body:{username:'rate-limit-synthetic-final'}})).status,429);report.tests.push('challenge endpoint rate-limits repeated auth attempts by IP');
+for(let i=1;i<=8;i++){const limited=await call('/api/auth/challenge',{method:'POST',headers:{'CF-Connecting-IP':`203.0.113.${i}`},body:{username:'account-rate-limit-synthetic'}});assert.equal(limited.status,200);}
+assert.equal((await call('/api/auth/challenge',{method:'POST',headers:{'CF-Connecting-IP':'203.0.113.9'},body:{username:'account-rate-limit-synthetic'}})).status,429);report.tests.push('challenge endpoint enforces per-account attempt limit across distinct client IPs without storing the raw account identifier');
+for(let i=0;i<8;i++){const limited=await call('/api/auth/challenge',{method:'POST',headers:{'CF-Connecting-IP':'198.51.100.250'},body:{username:`ip-rate-limit-synthetic-${i}`}});assert.equal(limited.status,200);}
+assert.equal((await call('/api/auth/challenge',{method:'POST',headers:{'CF-Connecting-IP':'198.51.100.250'},body:{username:'ip-rate-limit-synthetic-final'}})).status,429);report.tests.push('challenge endpoint also rate-limits repeated auth attempts by client IP');
 console.log(JSON.stringify({ok:true,testCount:report.tests.length,tests:report.tests},null,2));
 await rm(DBFILE,{force:true});

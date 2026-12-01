@@ -152,14 +152,20 @@ async function route(req, env) {
     if (!username) return json({ error: 'INVALID_REQUEST' }, 400, origin, env);
     const ip = req.headers.get('CF-Connecting-IP') || 'unknown';
     if(!env.RATE_LIMIT_PEPPER||unb64(env.RATE_LIMIT_PEPPER).length<32)return json({error:'AUTH_NOT_CONFIGURED'},503,origin,env);
-    const ipHash = b64(await digest(`${env.RATE_LIMIT_PEPPER}:${ip}`));
-    const previous = await env.DB.prepare('SELECT attempts,reset_at FROM auth_rate_limits WHERE ip_hash=?1').bind(ipHash).first();
-    const now = Date.now();
-    if (previous && Date.parse(previous.reset_at) > now && Number(previous.attempts) >= 8) return json({ error: 'RATE_LIMITED' }, 429, origin, env);
-    await env.DB.prepare(`INSERT INTO auth_rate_limits(ip_hash,attempts,reset_at) VALUES(?1,1,?2)
+    const ipHash = b64(await digest(`${env.RATE_LIMIT_PEPPER}:ip:${ip}`));
+    const accountHash = b64(await digest(`${env.RATE_LIMIT_PEPPER}:account:${username.toLowerCase()}`));
+    const now = Date.now(), limitSql=`INSERT INTO auth_rate_limits(ip_hash,attempts,reset_at) VALUES(?1,1,?2)
       ON CONFLICT(ip_hash) DO UPDATE SET attempts=CASE WHEN auth_rate_limits.reset_at<=?3 THEN 1 ELSE auth_rate_limits.attempts+1 END,
-      reset_at=CASE WHEN auth_rate_limits.reset_at<=?3 THEN ?2 ELSE auth_rate_limits.reset_at END`)
-      .bind(ipHash,new Date(now+15*60_000).toISOString(),nowIso()).run();
+      reset_at=CASE WHEN auth_rate_limits.reset_at<=?3 THEN ?2 ELSE auth_rate_limits.reset_at END`;
+    const [ipLimit,accountLimit]=await Promise.all([
+      env.DB.prepare('SELECT attempts,reset_at FROM auth_rate_limits WHERE ip_hash=?1').bind(ipHash).first(),
+      env.DB.prepare('SELECT attempts,reset_at FROM auth_rate_limits WHERE ip_hash=?1').bind(accountHash).first()
+    ]);
+    if ([ipLimit,accountLimit].some(x=>x&&Date.parse(x.reset_at)>now&&Number(x.attempts)>=8)) return json({ error: 'RATE_LIMITED' }, 429, origin, env);
+    await env.DB.batch([
+      env.DB.prepare(limitSql).bind(ipHash,new Date(now+15*60_000).toISOString(),nowIso()),
+      env.DB.prepare(limitSql).bind(accountHash,new Date(now+15*60_000).toISOString(),nowIso())
+    ]);
     const id = uuid(), nonce = b64(crypto.getRandomValues(new Uint8Array(32)));
     await env.DB.prepare('DELETE FROM auth_challenges WHERE expires_at<?1').bind(nowIso()).run();
     await env.DB.prepare('INSERT INTO auth_challenges(id,username,nonce,ip_hash,expires_at,created_at) VALUES(?1,?2,?3,?4,?5,?6)')
@@ -174,7 +180,7 @@ async function route(req, env) {
     if (!challenge) return json({ error: 'INVALID_CREDENTIALS' }, 401, origin, env);
     const admin = await env.DB.prepare('SELECT * FROM admins WHERE username=?1 AND active=1').bind(username).first();
     if(!env.RATE_LIMIT_PEPPER||unb64(env.RATE_LIMIT_PEPPER).length<32)return json({error:'AUTH_NOT_CONFIGURED'},503,origin,env);
-    if (challenge.ip_hash !== b64(await digest(`${env.RATE_LIMIT_PEPPER}:${req.headers.get('CF-Connecting-IP') || 'unknown'}`))) return json({ error: 'INVALID_CREDENTIALS' }, 401, origin, env);
+    if (challenge.ip_hash !== b64(await digest(`${env.RATE_LIMIT_PEPPER}:ip:${req.headers.get('CF-Connecting-IP') || 'unknown'}`))) return json({ error: 'INVALID_CREDENTIALS' }, 401, origin, env);
     let valid = false;
     if (admin && Number(admin.password_iterations) === KDF_ITERATIONS) {
       try {
@@ -185,7 +191,11 @@ async function route(req, env) {
       } catch { valid = false; }
     }
     if (!valid) return json({ error: 'INVALID_CREDENTIALS' }, 401, origin, env);
-    await env.DB.prepare('DELETE FROM auth_rate_limits WHERE ip_hash=?1').bind(challenge.ip_hash).run();
+    const accountRateKey=b64(await digest(`${env.RATE_LIMIT_PEPPER}:account:${username.toLowerCase()}`));
+    await env.DB.batch([
+      env.DB.prepare('DELETE FROM auth_rate_limits WHERE ip_hash=?1').bind(challenge.ip_hash),
+      env.DB.prepare('DELETE FROM auth_rate_limits WHERE ip_hash=?1').bind(accountRateKey)
+    ]);
     const token = b64(crypto.getRandomValues(new Uint8Array(32))), tokenHash = b64(await digest(token)), sid = uuid(), now = Date.now();
     await env.DB.prepare('DELETE FROM admin_sessions WHERE expires_at<?1 OR revoked_at<?2').bind(nowIso(),new Date(now-30*24*60*60_000).toISOString()).run();
     await env.DB.prepare('INSERT INTO admin_sessions(id,admin_id,token_hash,created_at,expires_at,last_seen_at) VALUES(?1,?2,?3,?4,?5,?4)')
