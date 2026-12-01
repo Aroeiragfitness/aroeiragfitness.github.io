@@ -432,6 +432,8 @@ async function route(req, env) {
       if (priorAllocation.payment_id !== paymentId || priorAllocation.charge_id !== chargeId || Number(priorAllocation.amount_cents) !== b.amountCents) return json({ error: 'IDEMPOTENCY_KEY_REUSED' }, 409, origin, env);
       return json({ id: priorAllocation.id, paymentId, chargeId, amountCents: b.amountCents, duplicate: true }, 200, origin, env);
     }
+    const duplicatePair = await env.DB.prepare('SELECT id FROM payment_allocations WHERE payment_id=?1 AND charge_id=?2').bind(paymentId,chargeId).first();
+    if (duplicatePair) return json({ error: 'ALLOCATION_ALREADY_EXISTS' }, 409, origin, env);
     const payment = await env.DB.prepare('SELECT id,student_id,amount_cents FROM payments WHERE id=?1').bind(paymentId).first();
     const charge = await env.DB.prepare('SELECT c.id,c.amount_cents,m.student_id FROM monthly_charges c JOIN memberships m ON m.id=c.membership_id WHERE c.id=?1').bind(chargeId).first();
     if (!payment || !charge) return json({ error: 'PAYMENT_OR_CHARGE_NOT_FOUND' }, 404, origin, env);
