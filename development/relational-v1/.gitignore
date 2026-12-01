@@ -5,5 +5,8 @@ __pycache__/
 *.pyc
 *.agfb
 *.export.sql
+*.backup.json
+*.migration-bundle.json
+*.vault.json
 *.db
 *.sqlite*

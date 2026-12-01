@@ -1,0 +1,33 @@
+name: Validate Aroeira relational foundation
+on:
+  push:
+    branches: [relational-foundation-v1]
+    paths:
+      - 'development/relational-v1/**'
+      - '.github/workflows/aroeira-relational-validate.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'development/relational-v1/**'
+      - '.github/workflows/aroeira-relational-validate.yml'
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check Worker and client JS syntax
+        run: cd development/relational-v1 && node --check worker.js && node --check auth-client.js
+      - name: Install test dependency
+        run: python -m pip install -r development/relational-v1/requirements.txt
+      - name: Run synthetic schema, migration and backup tests
+        run: cd development/relational-v1 && python -m unittest -v test_relational.py
+      - name: Run Worker API integration tests against local SQLite adapter
+        run: cd development/relational-v1 && node test_api.mjs

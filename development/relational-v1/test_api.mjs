@@ -1,0 +1,107 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { readFile, rm } from 'node:fs/promises';
+import { randomBytes } from 'node:crypto';
+import worker from './worker.js';
+import { bootstrapOwner, loginWithChallenge, derivePasswordVerifier } from './auth-client.js';
+
+class LocalHeaders {
+  constructor(initial={}) { this.map=new Map(); if(initial?.entries) { for(const [k,v] of initial.entries()) this.set(k,v); } else for(const [k,v] of Object.entries(initial||{})) this.set(k,v); }
+  set(k,v){this.map.set(String(k).toLowerCase(),String(v))}
+  get(k){return this.map.get(String(k).toLowerCase())||null}
+  entries(){return this.map.entries()}
+}
+class LocalRequest {
+  constructor(input,init={}) { this.url=typeof input==='string'?input:input.url; this.method=init.method||input.method||'GET'; this.headers=new LocalHeaders(init.headers||input.headers||{}); this._body=init.body===undefined?(input._body||''):String(init.body); }
+  async text(){return this._body}
+}
+class LocalResponse {
+  constructor(body=null,init={}){this.body=body;this.status=init.status||200;this.ok=this.status>=200&&this.status<300;this.headers=new LocalHeaders(init.headers||{})}
+  async text(){return this.body==null?'':String(this.body)}
+  async json(){return JSON.parse(await this.text())}
+}
+globalThis.Headers=LocalHeaders; globalThis.Request=LocalRequest; globalThis.Response=LocalResponse;
+
+const DBFILE='/tmp/aroeira-relational-api-e2e.sqlite';
+const bridge=new URL('./sqlite_bridge.py',import.meta.url).pathname;
+const schema=await readFile(new URL('./schema.sql',import.meta.url),'utf8');
+await rm(DBFILE,{force:true});
+function py(payload){
+ const r=spawnSync('python3',[bridge],{input:JSON.stringify({...payload,db:DBFILE}),encoding:'utf8'});
+ let value; try{value=JSON.parse(r.stdout)}catch{throw new Error(`SQLite bridge failed: ${r.stderr} ${r.stdout}`)}
+ if(r.status!==0||!value.ok){globalThis.__lastDbError=value.error||r.stderr;throw new Error(value.error||r.stderr||'sqlite bridge error')}
+ return value.result;
+}
+py({op:'init',schema});
+class Statement{
+ constructor(sql,args=[]){this.sql=sql;this.args=args}
+ bind(...args){return new Statement(this.sql,args)}
+ async first(){return py({op:'execute',sql:this.sql,args:this.args}).rows[0]||null}
+ async all(){const r=py({op:'execute',sql:this.sql,args:this.args});return {results:r.rows,success:true,meta:{changes:r.changes}}}
+ async run(){const r=py({op:'execute',sql:this.sql,args:this.args});return {success:true,meta:{changes:r.changes,last_row_id:r.lastRowId}}}
+}
+const DB={prepare(sql){return new Statement(sql)},async batch(stmts){return py({op:'batch',statements:stmts.map(s=>({sql:s.sql,args:s.args}))}).map(r=>({success:true,meta:{changes:r.changes,last_row_id:r.lastRowId}}))}};
+const APP_DATA_KEY=randomBytes(32).toString('base64');
+const env={DB,ALLOWED_ORIGIN:'https://aroeira-test.invalid',APP_DATA_KEY,RATE_LIMIT_PEPPER:randomBytes(32).toString('base64'),AUTH_BOOTSTRAP_SECRET:'synthetic-bootstrap-secret-only'};
+const base='https://aroeira-test.invalid';
+async function call(path,{method='GET',token,body,headers={}}={}){
+ const h=new Headers(headers);h.set('Origin',env.ALLOWED_ORIGIN);if(token)h.set('Authorization',`Bearer ${token}`);if(body!==undefined)h.set('Content-Type','application/json');
+ const req=new Request(base+path,{method,headers:h,body:body===undefined?undefined:JSON.stringify(body)});
+ return worker.fetch(req,env);
+}
+async function json(res){const text=await res.text();try{return JSON.parse(text)}catch{return {text}}}
+const report={tests:[]};
+const salt=randomBytes(16);const password='synthetic-local-passphrase-long-enough-2026';
+const verifier=await (await import('./auth-client.js')).derivePasswordVerifier(password,salt);
+const boot=await call('/api/auth/bootstrap',{method:'POST',headers:{'X-Bootstrap-Secret':env.AUTH_BOOTSTRAP_SECRET},body:{username:'owner',salt:Buffer.from(salt).toString('base64'),passwordVerifier:Buffer.from(verifier).toString('base64'),iterations:600000}});
+assert.equal(boot.status,201);report.tests.push('one-time owner bootstrap');
+assert.equal((await call('/api/students')).status,401);report.tests.push('private routes reject unauthenticated reads');
+const originalFetch=globalThis.fetch;
+globalThis.fetch=async(url,opts={})=>{const req=new Request(String(url),opts);const h=new Headers(req.headers);h.set('Origin',env.ALLOWED_ORIGIN);const res=await worker.fetch(new Request(req,{headers:h}),env);if(res.status>=400)console.error('local auth/api response',new URL(String(url)).pathname,res.status,await res.text());return res};
+let auth;
+try{auth=await loginWithChallenge(base,'owner',password)}finally{globalThis.fetch=originalFetch}
+assert.ok(auth.token);assert.equal((await call('/api/me',{token:auth.token})).status,200);report.tests.push('challenge/HMAC auth and session');
+const created=await json(await call('/api/students',{method:'POST',token:auth.token,body:{data:{name:'SYNTHETIC-ONLY',email:'synthetic@example.invalid',phone:'+5500000000000'}}}));
+assert.ok(created.id);assert.equal(created.rowVersion,1);
+const cipher=await DB.prepare('SELECT private_data_ciphertext,private_data_iv FROM students WHERE id=?1').bind(created.id).first();
+assert.ok(!cipher.private_data_ciphertext.includes('SYNTHETIC-ONLY'));
+assert.ok(!cipher.private_data_ciphertext.includes('synthetic@example.invalid'));
+assert.equal((await call(`/api/students/${created.id}`,{token:auth.token})).status,200);report.tests.push('individual student CRUD with encrypted PII at rest');
+const patch=phone=>call(`/api/students/${created.id}`,{method:'PATCH',token:auth.token,body:{rowVersion:1,data:{phone}}});
+const concurrent=await Promise.all([patch('+5511111111111'),patch('+5522222222222')]);
+assert.deepEqual(concurrent.map(x=>x.status).sort(),[200,409]);report.tests.push('optimistic concurrency: one writer wins, stale writer conflicts');
+const plan=await json(await call('/api/plans',{method:'POST',token:auth.token,body:{name:'Mensal sintético',amountCents:6990,billingPeriod:'month',periodCount:1}}));
+const membership=await json(await call('/api/memberships',{method:'POST',token:auth.token,body:{studentId:created.id,planId:plan.id,startsOn:'2026-12-01',nextDueOn:'2026-12-10'}}));
+assert.equal(membership.priceCents,6990);
+const charge=await json(await call('/api/charges',{method:'POST',token:auth.token,body:{membershipId:membership.id,periodKey:'2026-12',dueOn:'2026-12-10'}}));
+const duplicateCharge=await json(await call('/api/charges',{method:'POST',token:auth.token,body:{membershipId:membership.id,periodKey:'2026-12',dueOn:'2026-12-10'}}));
+if(duplicateCharge.duplicate!==true) console.error('charge repeat result',charge,duplicateCharge);assert.equal(duplicateCharge.duplicate,true);assert.equal(duplicateCharge.id,charge.id);
+const dueChange=await json(await call(`/api/memberships/${membership.id}`,{method:'PATCH',token:auth.token,body:{rowVersion:1,nextDueOn:'2027-01-10'}}));
+assert.equal(dueChange.nextDueOn,'2027-01-10');assert.equal((await DB.prepare('SELECT COUNT(*) AS n FROM payments').first()).n,0);
+const chargeAfter=await DB.prepare('SELECT amount_cents FROM monthly_charges WHERE id=?1').bind(charge.id).first();assert.equal(chargeAfter.amount_cents,6990);
+report.tests.push('plan snapshot, idempotent charge, due-date edit creates no payment and does not rewrite charge');
+const idem='payment-e2e-key-000001';
+const payBody={studentId:created.id,amountCents:6990,receivedAt:'2026-12-01T16:00:00.000Z',method:'pix'};
+const payment=await json(await call('/api/payments',{method:'POST',token:auth.token,headers:{'Idempotency-Key':idem},body:payBody}));
+const repeated=await json(await call('/api/payments',{method:'POST',token:auth.token,headers:{'Idempotency-Key':idem},body:payBody}));
+assert.ok(payment.id);assert.equal(repeated.duplicate,true);assert.equal(repeated.id,payment.id);
+assert.equal((await DB.prepare('SELECT COUNT(*) AS n FROM payments').first()).n,1);
+const paymentWithChangedBody=await call('/api/payments',{method:'POST',token:auth.token,headers:{'Idempotency-Key':idem},body:{...payBody,amountCents:8000}});
+assert.equal(paymentWithChangedBody.status,409);report.tests.push('payment idempotency, duplicate prevention and key-reuse conflict');
+const allocation=await json(await call(`/api/payments/${payment.id}/allocations`,{method:'POST',token:auth.token,headers:{'Idempotency-Key':'allocation-e2e-key-00001'},body:{chargeId:charge.id,amountCents:6990}}));
+assert.ok(allocation.id);assert.equal((await DB.prepare('SELECT calculated_status FROM v_monthly_charge_balance WHERE id=?1').bind(charge.id).first()).calculated_status,'paid');
+const reverse=await json(await call(`/api/payments/${payment.id}/reversals`,{method:'POST',token:auth.token,headers:{'Idempotency-Key':'reversal-e2e-key-000001'},body:{amountCents:2000,reason:'synthetic test',allocations:[{allocationId:allocation.id,amountCents:2000}]}}));
+assert.ok(reverse.id);
+const chargeBalance=await DB.prepare('SELECT allocated_cents,balance_cents,calculated_status FROM v_monthly_charge_balance WHERE id=?1').bind(charge.id).first();
+assert.equal(chargeBalance.allocated_cents,4990);assert.equal(chargeBalance.balance_cents,2000);assert.equal(chargeBalance.calculated_status,'partial');
+const payList=await json(await call('/api/payments',{token:auth.token}));assert.equal(payList.items[0].status,'partially_refunded');assert.equal(payList.items[0].net_received_cents,4990);
+report.tests.push('atomic payment allocation and partial reversal reopen charge, preserving original payment');
+const secondCharge=await json(await call('/api/charges',{method:'POST',token:auth.token,body:{membershipId:membership.id,periodKey:'2027-01',dueOn:'2027-01-10'}}));
+const rollbackCountBefore=(await DB.prepare('SELECT COUNT(*) AS n FROM audit_log').first()).n;
+const invalidAllocation=await call(`/api/payments/${payment.id}/allocations`,{method:'POST',token:auth.token,headers:{'Idempotency-Key':'allocation-invalid-e2e-01'},body:{chargeId:secondCharge.id,amountCents:1}});
+if(invalidAllocation.status!==409)console.error('allocation rejection db diagnostic',globalThis.__lastDbError);assert.equal(invalidAllocation.status,409);
+assert.equal((await DB.prepare('SELECT COUNT(*) AS n FROM audit_log').first()).n,rollbackCountBefore);
+report.tests.push('over-allocation rejected as conflict with no audit side effect');
+const after=await call('/api/auth/logout',{method:'POST',token:auth.token});assert.equal(after.status,200);assert.equal((await call('/api/me',{token:auth.token})).status,401);report.tests.push('logout revokes session');
+console.log(JSON.stringify({ok:true,testCount:report.tests.length,tests:report.tests},null,2));
+await rm(DBFILE,{force:true});

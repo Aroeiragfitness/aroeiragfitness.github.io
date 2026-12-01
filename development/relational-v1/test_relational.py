@@ -29,7 +29,7 @@ class RelationalSchemaTests(unittest.TestCase):
   with self.assertRaises(sqlite3.IntegrityError): self.db.execute("INSERT INTO memberships(id,student_id,plan_name_snapshot,price_cents_snapshot,billing_period_snapshot,status,created_at,updated_at) VALUES('bad','missing','bad',1,'month','active','x','x')")
  def test_amounts_are_integer_cents(self):
   self.assertEqual(parse_money_cents('R$ 1.234,56'),123456); self.assertEqual(parse_money_cents(69.9),6990)
-  self.assertIsNone(parse_money_cents('69,999')); self.assertIsNone(parse_money_cents(-3))
+  self.assertIsNone(parse_money_cents('69,999')); self.assertIsNone(parse_money_cents(-3)); self.assertIsNone(parse_money_cents(69.999))
   with self.assertRaises(sqlite3.IntegrityError): self.db.execute("INSERT INTO plans(id,name,amount_cents,billing_period,created_at,updated_at) VALUES('bad','Bad',69.9,'month','x','x')")
  def test_payment_idempotency_and_immutable_history(self):
   self.payment()
@@ -50,7 +50,11 @@ class RelationalSchemaTests(unittest.TestCase):
   self.payment(); self.db.execute("INSERT INTO payment_reversals(id,payment_id,amount_cents,reversed_at,reason_ciphertext,request_digest,idempotency_key,recorded_by,created_at) VALUES('rev-1','pay-1',2000,'2026-12-02','cipher','digest','reversal-idem-0001','admin-1','2026')")
   with self.assertRaises(sqlite3.IntegrityError): self.db.execute("INSERT INTO payment_reversals(id,payment_id,amount_cents,reversed_at,reason_ciphertext,request_digest,idempotency_key,recorded_by,created_at) VALUES('rev-2','pay-1',5000,'2026-12-02','cipher','digest','reversal-idem-0002','admin-1','2026')")
   with self.assertRaises(sqlite3.IntegrityError): self.db.execute("UPDATE payment_reversals SET amount_cents=1 WHERE id='rev-1'")
-  self.assertEqual(self.db.execute("SELECT net_received_cents FROM v_payment_net_received WHERE id='pay-1'").fetchone()[0],4990)
+  status=self.db.execute("SELECT net_received_cents,calculated_status FROM v_payment_net_received WHERE id='pay-1'").fetchone()
+  self.assertEqual(tuple(status),(4990,'partially_refunded'))
+  self.db.execute("INSERT INTO payment_reversals(id,payment_id,amount_cents,reversed_at,reason_ciphertext,request_digest,idempotency_key,recorded_by,created_at) VALUES('rev-2','pay-1',4990,'2026-12-03','cipher','digest2','reversal-idem-0002','admin-1','2026')")
+  status=self.db.execute("SELECT net_received_cents,calculated_status FROM v_payment_net_received WHERE id='pay-1'").fetchone()
+  self.assertEqual(tuple(status),(0,'refunded'))
  def test_reversal_reopens_allocated_charge_without_deleting_payment(self):
   self.payment()
   self.db.execute("INSERT INTO payment_allocations VALUES('alloc-1','pay-1','charge-1',6990,'allocation-idem-0001','2026')")
@@ -70,14 +74,18 @@ class RelationalSchemaTests(unittest.TestCase):
 
 class LegacyMigrationTests(unittest.TestCase):
  def test_preserve_unknown_fields_legacy_and_findings(self):
-  source={'students':[{'id':1,'name':'Joana','plan':'Mensal','value':'69,90','due':'2026-12-15','paymentHistory':[{'date':'2026-11-15','value':'69,90','month':'NOV/2026'},{'date':'2026-11-15','value':'69,90','month':'NOV/2026'},{'date':'bad','value':'x'}],'evaluations':[{'id':4,'date':'2026-10-01','peso':'60','newUnknownMetric':'x'}],'unknownObject':{'kept':True}}, {'id':1,'name':'Duplicate','customField':7}], 'history':[{'unknownRoot':True}],'lastUpdate':'2026-11-24T17:55:58.810Z'}
+  source={'students':[{'id':1,'name':'Joana','plan':'Mensal','value':'69,90','due':'2026-12-15','paymentHistory':[{'date':'2026-11-15','value':'69,90','month':'NOV/2026'},{'date':'2026-11-15','value':'69,90','month':'NOV/2026'},{'date':'bad','value':'x'}],'evaluations':[{'id':4,'date':'2026-10-01','peso':'60','newUnknownMetric':'x'},{'id':4,'date':'2026-10-02','peso':'61'}],'unknownObject':{'kept':True}}, {'id':1,'name':'Duplicate','customField':7}], 'history':[{'unknownRoot':True}],'lastUpdate':'2026-11-24T17:55:58.810Z'}
   x=normalize_vault(source)
   self.assertEqual(x['summary']['source_students'],2); self.assertEqual(x['summary']['normalized_students'],2)
   self.assertNotEqual(x['students'][0]['id'],x['students'][1]['id'])
   self.assertEqual(x['summary']['valid_payments'],2); self.assertEqual(x['summary']['valid_payment_cents'],13980)
-  self.assertEqual(x['summary']['assessments'],1); self.assertGreaterEqual(x['summary']['blocking_findings'],1)
+  self.assertEqual(x['summary']['assessments'],2); self.assertGreaterEqual(x['summary']['blocking_findings'],1)
   archive=json.dumps(x['archive'],ensure_ascii=False)
   self.assertIn('unknownObject',archive); self.assertIn('newUnknownMetric',archive); self.assertIn('unknownRoot',archive)
+  source_paths=[a['source_path'] for a in x['archive']]
+  self.assertEqual(len(source_paths),len(set(source_paths)))
+  assessment_ids=[a['id'] for a in x['assessments']]
+  self.assertEqual(len(assessment_ids),len(set(assessment_ids)))
  def test_stable_repeatable_ids_and_validators(self):
   d={'students':[{'id':'A','name':'N','plan':'Plano Mensal','value':'10,00'}],'history':[]}
   a=normalize_vault(d); b=normalize_vault(d)

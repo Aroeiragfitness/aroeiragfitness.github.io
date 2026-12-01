@@ -314,7 +314,10 @@ CREATE VIEW IF NOT EXISTS v_payment_net_received AS
 SELECT p.id, p.student_id, p.membership_id, p.amount_cents AS gross_cents,
   COALESCE(SUM(r.amount_cents),0) AS reversed_cents,
   p.amount_cents - COALESCE(SUM(r.amount_cents),0) AS net_received_cents,
-  p.received_at, p.method, p.status
+  p.received_at, p.method,
+  CASE WHEN p.amount_cents-COALESCE(SUM(r.amount_cents),0)=0 THEN 'refunded'
+       WHEN COALESCE(SUM(r.amount_cents),0)>0 THEN 'partially_refunded'
+       ELSE 'received' END AS calculated_status
 FROM payments p LEFT JOIN payment_reversals r ON r.payment_id=p.id GROUP BY p.id;
 
 CREATE VIEW IF NOT EXISTS v_monthly_charge_balance AS

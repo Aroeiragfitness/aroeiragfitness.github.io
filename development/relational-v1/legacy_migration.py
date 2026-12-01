@@ -26,7 +26,11 @@ def parse_money_cents(value):
     if value is None or value == '': return None
     if isinstance(value, (int,float)):
         if isinstance(value,float) and not (value == value and abs(value) != float('inf')): return None
-        value = format(Decimal(str(value)).quantize(Decimal('0.01')), 'f')
+        try:
+            numeric=Decimal(str(value))
+            if not numeric.is_finite() or numeric.as_tuple().exponent < -2: return None
+            value=format(numeric,'f')
+        except InvalidOperation: return None
     if not isinstance(value,str): return None
     s=value.strip().replace('R$','').replace(' ','')
     if ',' in s: s=s.replace('.','').replace(',','.')
@@ -80,7 +84,9 @@ def normalize_vault(data):
         duplicate=old in seen
         uid=stable_id('student',f'{old}:duplicate:{i}' if duplicate else old)
         legacy_id=old if not duplicate else f'{old}#duplicate-{i}'
-        if duplicate: findings.append({'severity':'review','code':'DUPLICATE_LEGACY_STUDENT_ID','source_path':path})
+        if duplicate:
+            findings.append({'severity':'review','code':'DUPLICATE_LEGACY_STUDENT_ID','source_path':path})
+            path=f'{path}#duplicate-row-{i}'
         seen[old]=uid
         name=str(s.get('name',s.get('nome','')) or '').strip()
         if not name: findings.append({'severity':'blocking','code':'STUDENT_NAME_MISSING','source_path':path})
@@ -119,7 +125,8 @@ def normalize_vault(data):
             if not valid_iso_date(e.get('date')):
                 findings.append({'severity':'review','code':'ASSESSMENT_DATE_REQUIRES_REVIEW','source_path':source}); continue
             measurements={k:v for k,v in e.items() if k not in {'id','date'}}
-            assessments.append({'id':stable_id('assessment',f'{legacy_id}:{e.get("id",j)}'),'student_id':uid,'assessed_on':e['date'],'measurements':measurements,'legacy_id':f'{legacy_id}:{e.get("id",j)}','source_path':source})
+            assessment_legacy_id=f'{legacy_id}:{e.get("id",j)}:{j}'
+            assessments.append({'id':stable_id('assessment',assessment_legacy_id),'student_id':uid,'assessed_on':e['date'],'measurements':measurements,'legacy_id':assessment_legacy_id,'source_path':source})
         for j,item in enumerate(s.get('gymHistory') if isinstance(s.get('gymHistory'),list) else []):
             archive.append({'entity_type':'legacy_history','legacy_entity_id':legacy_id,'source_path':f'{path}/gymHistory/{j}','payload':item})
     archive.append({'entity_type':'legacy_root','legacy_entity_id':None,'source_path':'root/history','payload':data['history']})

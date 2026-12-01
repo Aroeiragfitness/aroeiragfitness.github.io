@@ -22,6 +22,8 @@
 
 ## Modelo de dados
 
+A classificação de campos, a diferença de confidencialidade em relação ao cofre e o risco específico de autenticação estão descritos em `DATA_CLASSIFICATION.md`. Ela é uma proposta para revisar antes de corte, não decisão de liberar PII em claro.
+
 Tabelas: `admins`, `admin_sessions`, `auth_challenges`, `auth_rate_limits`, `students`, `plans`, `memberships`, `monthly_charges`, `payments`, `payment_allocations`, `payment_reversals`, `payment_allocation_reversals`, `physical_assessments`, `settings`, `audit_log`, `schema_migrations`, `migration_runs`, `legacy_records`, `migration_findings`. Views: `v_payment_net_received`, `v_monthly_charge_balance`. Estorno de pagamento pode ser alocado a estornos de cobranças, para que saldo e status da mensalidade reabram sem apagar a transação original.
 
 Dados pessoais do aluno, medidas de avaliação, configurações e anotações são cifrados pela aplicação com AES-256-GCM. Valores financeiros e referências operacionais ficam consultáveis no D1; o servidor passa a ter capacidade de descriptografar campos pessoais ao processá-los. Isso é uma redução relativa à cifra ponta a ponta do cofre atual e **não pode ser ativado em produção sem aprovação separada**. `APP_DATA_KEY` tem de ser segredo do Worker, não está no banco nem no Git; existe versionamento de envelope/ciphertext, mas rotação e recuperação da chave ainda precisam de procedimento formal.
@@ -32,9 +34,12 @@ Financeiro usa centavos inteiros, registros de pagamento append-only, idempotenc
 
 ## Validação local concluída
 
-Executado em Python 3.13 + SQLite local, sem dados reais: `python3 -m unittest -v` — **13 testes aprovados** para FKs, centavos, unicidade, imutabilidade, não gerar pagamento ao alterar vencimento, alocação acima do limite, estorno limitado com reabertura do saldo, atomicidade transacional local, preservação de campos legados, IDs estáveis e backup/migração sintéticos cifrados e recuperados.
+- Python + SQLite local, sem dados reais: `python3 -m unittest -v` — **13 testes aprovados** para FKs, centavos, unicidade, imutabilidade, não gerar pagamento ao alterar vencimento, alocação acima do limite, estorno limitado com reabertura do saldo, atomicidade transacional local, preservação de campos legados, IDs estáveis e backup/migração sintéticos cifrados e recuperados.
+- **10 testes de integração da API** executam o Worker diretamente num harness local com SQLite transacional: provisionamento/auth, leitura não autenticada bloqueada, cadastro/edição cifrados, conflito entre gravações, matrícula/plano, cobrança repetida, vencimento sem receita, pagamento idempotente, alocação/estorno, rejeição de sobrealocação e logout.
+- Isso valida os fluxos do Worker sobre o contrato SQLite local; **não substitui execução no runtime Cloudflare Workers/D1**. Wrangler/Miniflare e integração remota não foram executados.
+- Um workflow CI anterior passou em run 46685759073; a revisão atual adicionou harness e testes API, então precisa aguardar novo CI aprovado antes de declarar branch inteiramente validada.
 
-A sintaxe JS foi verificada por parser Tree-sitter local e por `node --check` no GitHub Actions. O workflow da branch concluiu **success** (run 46685759073). Não foi executado Workers runtime, teste E2E API, integração D1 remota, benchmark real, cifra em navegador real, teste de autenticação completo nem deploy.
+Não foi executado D1 remoto, benchmark real, teste biométrico/financeiro real, navegador final nem deploy.
 
 ## Migração e backup — não prontos para corte
 

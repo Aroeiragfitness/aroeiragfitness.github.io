@@ -3,8 +3,9 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "check:worker": "node --check worker.js && node --check auth-client.js",
+    "check:worker": "node --check worker.js && node --check auth-client.js && node --check test_api.mjs",
     "test:python": "python3 -m unittest -v test_relational.py",
+    "test:api": "node test_api.mjs",
     "dev": "npx --yes wrangler@4.170.0 dev --local"
   }
 }

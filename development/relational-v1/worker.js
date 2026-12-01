@@ -297,24 +297,59 @@ async function route(req, env) {
     ]);
     return json({ id, ...record, status: 'active', createdAt: now }, 201, origin, env);
   }
+  const membershipMatch=path.match(/^\/api\/memberships\/([0-9a-f-]{36})$/i);
+  if(membershipMatch&&req.method==='PATCH'){
+    const id=membershipMatch[1],b=await bodyJson(req),old=await env.DB.prepare('SELECT * FROM memberships WHERE id=?1').bind(id).first();
+    if(!old)return json({error:'NOT_FOUND'},404,origin,env);
+    if(!Number.isSafeInteger(b.rowVersion)||Number(old.row_version)!==b.rowVersion)return json({error:'CONFLICT',rowVersion:old.row_version},409,origin,env);
+    if(b.nextDueOn!==undefined&&b.nextDueOn!==null&&!validDate(b.nextDueOn))return json({error:'INVALID_DUE_DATE'},400,origin,env);
+    if(b.status!==undefined&&!['active','paused','ended'].includes(b.status))return json({error:'INVALID_MEMBERSHIP_STATUS'},400,origin,env);
+    let planId=old.plan_id,planName=old.plan_name_snapshot,price=Number(old.price_cents_snapshot),period=old.billing_period_snapshot;
+    if(b.planId!==undefined&&b.planId!==old.plan_id){
+      if(b.planId===null){if(typeof b.planNameSnapshot!=='string'||!b.planNameSnapshot.trim()||!cents(b.priceCents)||!['day','week','month','year','custom'].includes(b.billingPeriod))return json({error:'INVALID_PLAN_SNAPSHOT'},400,origin,env);planId=null;planName=b.planNameSnapshot.trim();price=b.priceCents;period=b.billingPeriod;}
+      else{const p=await env.DB.prepare('SELECT id,name,amount_cents,billing_period,active FROM plans WHERE id=?1').bind(b.planId).first();if(!p||Number(p.active)!==1)return json({error:'ACTIVE_PLAN_NOT_FOUND'},404,origin,env);planId=p.id;planName=p.name;price=Number(p.amount_cents);period=p.billing_period;}
+    }
+    const due=b.nextDueOn===undefined?old.next_due_on:b.nextDueOn,status=b.status||old.status,now=nowIso(),rid=uuid();
+    const before=await recordHash({planId:old.plan_id,planName:old.plan_name_snapshot,priceCents:old.price_cents_snapshot,billingPeriod:old.billing_period_snapshot,nextDueOn:old.next_due_on,status:old.status});
+    const after=await recordHash({planId,planName,priceCents:price,billingPeriod:period,nextDueOn:due,status});
+    const a=auditStmt(actor,'membership',id,'updated',rid,before,after);
+    await env.DB.batch([
+      env.DB.prepare(`UPDATE memberships SET plan_id=?1,plan_name_snapshot=?2,price_cents_snapshot=?3,billing_period_snapshot=?4,next_due_on=?5,status=?6,updated_at=?7,row_version=row_version+1 WHERE id=?8 AND row_version=?9`)
+        .bind(planId,planName,price,period,due,status,now,id,b.rowVersion),
+      env.DB.prepare(`INSERT INTO audit_log(id,admin_id,entity_type,entity_id,action,occurred_at,request_id,before_digest,after_digest)
+        SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9 WHERE EXISTS(SELECT 1 FROM memberships WHERE id=?4 AND row_version=?10 AND updated_at=?11)`)
+        .bind(...a.args,b.rowVersion+1,now)
+    ]);
+    const confirmed=await env.DB.prepare("SELECT id FROM audit_log WHERE request_id=?1 AND entity_type='membership'").bind(rid).first();
+    if(!confirmed)return json({error:'CONFLICT'},409,origin,env);
+    const current=await env.DB.prepare('SELECT row_version FROM memberships WHERE id=?1').bind(id).first();
+    return json({id,planId,planNameSnapshot:planName,priceCents:price,billingPeriod:period,nextDueOn:due,status,rowVersion:current.row_version,updatedAt:now},200,origin,env);
+  }
   if (path === '/api/charges' && req.method === 'GET') {
     const {results}=await env.DB.prepare(`SELECT id,membership_id,period_key,due_on,amount_cents,status,created_at,updated_at FROM monthly_charges ORDER BY due_on DESC LIMIT 100`).all();
     return json({items:results},200,origin,env);
   }
   if (path === '/api/charges' && req.method === 'POST') {
     const b = await bodyJson(req), id = uuid(), now = nowIso(), requestId = uuid();
-    if (typeof b.membershipId !== 'string' || !/^[0-9a-f-]{36}$/i.test(b.membershipId) || typeof b.periodKey !== 'string' || !/^(\d{4}-\d{2}|custom:[A-Za-z0-9._:-]{1,80})$/.test(b.periodKey) || !validDate(b.dueOn) || !cents(b.amountCents)) return json({ error: 'INVALID_CHARGE' }, 400, origin, env);
+    if (typeof b.membershipId !== 'string' || !/^[0-9a-f-]{36}$/i.test(b.membershipId) || typeof b.periodKey !== 'string' || !/^(\d{4}-\d{2}|custom:[A-Za-z0-9._:-]{1,80})$/.test(b.periodKey) || !validDate(b.dueOn) || (b.amountCents!==undefined&&!cents(b.amountCents))) return json({ error: 'INVALID_CHARGE' }, 400, origin, env);
     const membership=await env.DB.prepare("SELECT id,price_cents_snapshot FROM memberships WHERE id=?1 AND status='active'").bind(b.membershipId).first();
     if (!membership) return json({ error: 'MEMBERSHIP_NOT_FOUND' }, 404, origin, env);
     const amountCents=b.amountCents===undefined?Number(membership.price_cents_snapshot):b.amountCents;
     if(!Number.isSafeInteger(amountCents)||amountCents<0||amountCents!==Number(membership.price_cents_snapshot)) return json({error:'CHARGE_AMOUNT_MUST_MATCH_MEMBERSHIP_PRICE'},409,origin,env);
     const a = auditStmt(actor, 'monthly_charge', id, 'created', requestId, null, await recordHash({ membershipId: b.membershipId, periodKey: b.periodKey, dueOn: b.dueOn, amountCents }));
     await env.DB.batch([
-      env.DB.prepare(`INSERT INTO monthly_charges(id,membership_id,period_key,due_on,amount_cents,status,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,'open',?6,?6)`)
+      env.DB.prepare(`INSERT INTO monthly_charges(id,membership_id,period_key,due_on,amount_cents,status,created_at,updated_at)
+        VALUES(?1,?2,?3,?4,?5,'open',?6,?6) ON CONFLICT(membership_id,period_key) DO NOTHING`)
         .bind(id,b.membershipId,b.periodKey,b.dueOn,amountCents,now),
-      env.DB.prepare(a.sql).bind(...a.args)
+      env.DB.prepare(`INSERT INTO audit_log(id,admin_id,entity_type,entity_id,action,occurred_at,request_id,before_digest,after_digest)
+        SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9 WHERE EXISTS(SELECT 1 FROM monthly_charges WHERE id=?10)`)
+        .bind(...a.args,id)
     ]);
-    return json({ id, membershipId: b.membershipId, periodKey: b.periodKey, dueOn: b.dueOn, amountCents: b.amountCents, status: 'open' }, 201, origin, env);
+    const savedCharge=await env.DB.prepare('SELECT id,membership_id,period_key,due_on,amount_cents,status FROM monthly_charges WHERE membership_id=?1 AND period_key=?2').bind(b.membershipId,b.periodKey).first();
+    if(!savedCharge)return json({error:'CHARGE_WRITE_FAILED'},409,origin,env);
+    if(savedCharge.due_on!==b.dueOn||Number(savedCharge.amount_cents)!==amountCents)return json({error:'CHARGE_PERIOD_ALREADY_EXISTS'},409,origin,env);
+    const duplicate=savedCharge.id!==id;
+    return json({ id:savedCharge.id, membershipId:savedCharge.membership_id, periodKey:savedCharge.period_key, dueOn:savedCharge.due_on, amountCents:savedCharge.amount_cents, status:savedCharge.status, duplicate }, duplicate?200:201, origin, env);
   }
 
   if (path === '/api/students' && req.method === 'GET') {
@@ -399,10 +434,17 @@ async function route(req, env) {
     }
     const duplicatePair = await env.DB.prepare('SELECT id,amount_cents FROM payment_allocations WHERE payment_id=?1 AND charge_id=?2').bind(paymentId,chargeId).first();
     if (duplicatePair) return json({ error: 'ALLOCATION_ALREADY_EXISTS' }, 409, origin, env);
-    const payment = await env.DB.prepare('SELECT id,student_id FROM payments WHERE id=?1').bind(paymentId).first();
-    const charge = await env.DB.prepare('SELECT c.id,m.student_id FROM monthly_charges c JOIN memberships m ON m.id=c.membership_id WHERE c.id=?1').bind(chargeId).first();
+    const payment = await env.DB.prepare('SELECT id,student_id,amount_cents FROM payments WHERE id=?1').bind(paymentId).first();
+    const charge = await env.DB.prepare('SELECT c.id,c.amount_cents,m.student_id FROM monthly_charges c JOIN memberships m ON m.id=c.membership_id WHERE c.id=?1').bind(chargeId).first();
     if (!payment || !charge) return json({ error: 'PAYMENT_OR_CHARGE_NOT_FOUND' }, 404, origin, env);
     if (payment.student_id !== charge.student_id) return json({ error: 'STUDENT_MISMATCH' }, 409, origin, env);
+    const paymentTotals=await env.DB.prepare(`SELECT COALESCE((SELECT SUM(amount_cents) FROM payment_allocations WHERE payment_id=?1),0) AS allocated,
+      COALESCE((SELECT SUM(ar.amount_cents) FROM payment_allocation_reversals ar JOIN payment_allocations a ON a.id=ar.allocation_id WHERE a.payment_id=?1),0) AS reversed,
+      COALESCE((SELECT SUM(amount_cents) FROM payment_reversals WHERE payment_id=?1),0) AS payment_reversed`).bind(paymentId).first();
+    const chargeTotals=await env.DB.prepare(`SELECT COALESCE((SELECT SUM(amount_cents) FROM payment_allocations WHERE charge_id=?1),0) AS allocated,
+      COALESCE((SELECT SUM(ar.amount_cents) FROM payment_allocation_reversals ar JOIN payment_allocations a ON a.id=ar.allocation_id WHERE a.charge_id=?1),0) AS reversed`).bind(chargeId).first();
+    if(Number(paymentTotals.allocated)-Number(paymentTotals.reversed)+b.amountCents>Number(payment.amount_cents)-Number(paymentTotals.payment_reversed)) return json({error:'PAYMENT_ALLOCATION_EXCEEDS_REMAINING'},409,origin,env);
+    if(Number(chargeTotals.allocated)-Number(chargeTotals.reversed)+b.amountCents>Number(charge.amount_cents)) return json({error:'CHARGE_ALLOCATION_EXCEEDS_REMAINING'},409,origin,env);
     const id = uuid(), now = nowIso(), requestId = uuid();
     const a = auditStmt(actor, 'payment_allocation', id, 'created', requestId, null, await recordHash({ paymentId, chargeId, amountCents: b.amountCents }));
     await env.DB.batch([
@@ -464,10 +506,14 @@ async function route(req, env) {
   }
   if (path === '/api/payments' && req.method === 'GET') {
     const limit = Math.max(1, Math.min(100, Number(url.searchParams.get('limit')) || 50)), offset = Math.max(0, Number(url.searchParams.get('offset')) || 0);
-    const { results } = await env.DB.prepare(`SELECT p.id,p.student_id,p.amount_cents,p.received_at,p.method,p.status,p.external_reference,
-      COALESCE((SELECT SUM(r.amount_cents) FROM payment_reversals r WHERE r.payment_id=p.id),0) AS reversed_cents
+    const { results } = await env.DB.prepare(`SELECT p.id,p.student_id,p.amount_cents,p.received_at,p.method,p.external_reference,
+      COALESCE((SELECT SUM(r.amount_cents) FROM payment_reversals r WHERE r.payment_id=p.id),0) AS reversed_cents,
+      p.amount_cents-COALESCE((SELECT SUM(r.amount_cents) FROM payment_reversals r WHERE r.payment_id=p.id),0) AS net_received_cents,
+      CASE WHEN p.amount_cents-COALESCE((SELECT SUM(r.amount_cents) FROM payment_reversals r WHERE r.payment_id=p.id),0)=0 THEN 'refunded'
+           WHEN COALESCE((SELECT SUM(r.amount_cents) FROM payment_reversals r WHERE r.payment_id=p.id),0)>0 THEN 'partially_refunded'
+           ELSE 'received' END AS status
       FROM payments p ORDER BY p.received_at DESC LIMIT ?1 OFFSET ?2`).bind(limit, offset).all();
-    return json({ items: results.map(p => ({ ...p, net_received_cents: p.amount_cents - p.reversed_cents })), limit, offset }, 200, origin, env);
+    return json({ items: results, limit, offset }, 200, origin, env);
   }
 
   return json({ error: 'NOT_FOUND' }, 404, origin, env);
