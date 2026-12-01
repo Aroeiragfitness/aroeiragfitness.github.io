@@ -34,6 +34,8 @@ jobs:
         run: cd development/relational-v1 && python -m unittest -v test_relational.py
       - name: Run administrative UI contract checks
         run: cd development/relational-v1 && npm run test:ui
+      - name: Run service-worker cache isolation tests
+        run: cd development/relational-v1 && npm run test:pwa
       - name: Run Worker API integration tests against local SQLite adapter
         run: cd development/relational-v1 && npm run test:api
       - name: Apply schema to local Wrangler D1

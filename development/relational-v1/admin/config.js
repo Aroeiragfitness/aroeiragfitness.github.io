@@ -1,3 +1,2 @@
-// Configure only with a separate isolated development Worker URL; do not point this UI at the legacy production API.
-// Example: window.AROEIRA_ADMIN_CONFIG = { apiBase: 'https://your-isolated-worker.example.workers.dev' };
-window.AROEIRA_ADMIN_CONFIG = { apiBase: '' };
+// Wrangler dev default: isolated local Worker only; never points to production. Override only in a separate homologation build.
+window.AROEIRA_ADMIN_CONFIG = { apiBase: 'http://127.0.0.1:8787' };
