@@ -9,16 +9,16 @@
 - O branch público contém somente código de fundação, esquema sintético e documentação; não incluir backup, export SQL, `.dev.vars`, chaves ou dados de alunos.
 - Não foi criado outro Worker ou D1 remoto. A criação de recursos remotos fica suspensa até ser comprovado o plano/limite da conta e autorizado o custo zero para esses recursos.
 - Não foi recuperado nem descriptografado cofre real. Não há acesso aos caches locais de outros aparelhos nem evidência de que todos os dispositivos sincronizaram.
-- O acesso de Cloudflare disponível mostra duas bases D1, sem subscriptions pagas retornadas; o endpoint de billing falhou e a permissão Analytics não está disponível. **O plano Free e o faturamento não foram comprovados; não declarar custo zero como confirmado.**
+- A consulta GraphQL Cloudflare permitiu métricas de D1/Worker para 30/11 e 01/12; a consulta do perfil de billing falhou (`Your billing profile could not be loaded`). A configuração do Worker indica usage model `standard`. **Plano, faturas, cotas completas e custo permanecem sem comprovação; não declarar custo zero como confirmado.** (Detalhes e evidências em `FINAL_TASKFORCE_MATRIX.md`.)
 - Última consulta somente de metadados ao cofre produtivo: revisão 64, `updated_at` 2026-12-01 16:40:00 UTC, registro de 48.980 bytes; a consulta final registrou `changed_db=false` e zero linhas escritas. Isso não detecta alterações locais em aparelhos desconectados; nenhum dado pessoal foi baixado.
 
 ## Interface administrativa candidata (Bloco 2 — implementação isolada; homologação pendente)
 
 A nova aplicação fica em `admin/` e não altera os arquivos publicados nem o código do portal do aluno. Mantém paleta preta/dourada, logo oficial e slogan; navegação mobile com Início, Alunos, Marketing, Financeiro e Configurações; desktop com menu lateral. Inclui cards Feed/Stories exportáveis em PNG, QR/Pix, filtros CSV/financeiros, avaliação com gráfico, planos e matrículas, além de área técnica avançada exclusiva do titular. A troca de plano encerra a matrícula anterior e cria um novo snapshot em operação atômica; o contrato antigo não é reprecificado.
 
-`admin/config.js` aponta por padrão para Wrangler local em `http://127.0.0.1:8787`; o Worker exige origem allowlisted do servidor estático local (por padrão `http://localhost:8788`) e a UI bloqueia a API de produção. Configuração remota de homologação não foi feita. Backup exporta manualmente dados disponíveis por sessão, cifra localmente com senha independente e valida AES-GCM; não é rotina automática, cópia server-side independente ou restauração. A restauração transacional permanece bloqueada até preservar e reconciliar IDs, alocações, estornos, configurações e auditoria. O portal do aluno e produção não foram alterados. Falta executar e capturar E2E autenticado em navegador real.
+`admin/config.js` aponta por padrão para Wrangler local em `http://127.0.0.1:8787`; o Worker exige origem allowlisted do servidor estático local (por padrão `http://localhost:8788`) e a UI bloqueia a API de produção. Configuração remota de homologação não foi feita. Backup exporta manualmente dados disponíveis por sessão, cifra localmente com senha independente e valida AES-GCM; não é rotina automática, cópia server-side independente ou restauração. A restauração transacional permanece bloqueada até preservar e reconciliar IDs, alocações, estornos, configurações e auditoria. O portal do aluno e produção não foram alterados. A suíte E2E autenticada em Chromium e matriz de screenshots está em execução/validação; consultar `FINAL_TASKFORCE_MATRIX.md` para o estado mais recente e pendências.
 
-Arquivos de interface/teste: `admin/index.html`, `admin/admin.js`, `admin/admin.css`, `admin/visual.css`, `admin/config.js`, `admin/manifest.webmanifest`, `admin/sw.js`, ícones `admin/icon-{192,512}.png`, QR local `admin/qrcode.min.js`, `test_admin_ui.mjs` e `test_pwa.mjs`. Matriz detalhada de aceite e lacunas em `BLOCK2_ACCEPTANCE.md`.
+Arquivos de interface/teste: `admin/index.html`, `admin/admin.js`, `admin/admin.css`, `admin/visual.css`, `admin/config.js`, `admin/manifest.webmanifest`, `admin/sw.js`, ícones `admin/icon-{192,512}.png`, QR local `admin/qrcode.min.js`, `test_admin_ui.mjs` e `test_pwa.mjs`. Matriz funcional em `BLOCK2_ACCEPTANCE.md`; matriz persistente da força-tarefa final em `FINAL_TASKFORCE_MATRIX.md`.
 
 ## Arquivos
 
@@ -55,7 +55,7 @@ Financeiro usa centavos inteiros, registros de pagamento append-only, idempotenc
 - A UI foi validada por sintaxe e checks de contrato (rotas, CSP, responsividade declarada e bloqueio da API legacy), não por navegação visual autenticada em desktop/celular. Rotação, ciclo de admins e settings foram testados em harness SQLite, não no Miniflare. Nenhum teste usou produção, credenciais reais ou deploy.
 - O teste de runtime usa D1 local efêmero com fixtures sintéticas; não é homologação na conta real nem valida quotas/cobrança da Cloudflare.
 
-Não foi executado D1 remoto, benchmark real, teste biométrico/financeiro real, navegador final nem deploy.
+Não foi executado D1 remoto, benchmark real, teste biométrico/financeiro real ou deploy. O E2E Chromium em Miniflare está sendo conduzido em CI; resultados e estado final precisam ser confirmados no run da matriz, sem inferir conclusão a partir do workflow iniciado.
 
 ## Migração e backup — não prontos para corte
 
@@ -65,15 +65,8 @@ Não foi executado D1 remoto, benchmark real, teste biométrico/financeiro real,
 - `backup.py` passou round-trip sintético cifrado e integridade SQLite local. Não há export real D1, backup independente do banco real nem restauração de produção comprovados.
 - A migração definitiva permanece bloqueada até backup real/independente, teste de restauração isolado, Analytics/plano, autorização de uso de cópia real, importador e comparação integral. Rollback exige reconciliar operações novas; copiar de volta o cofre antigo não inclui gravações posteriores.
 
-## Trabalho ainda necessário antes de entrega operacional
+## Pacotes e gates antes de entrega operacional
 
-1. Fazer o frontend responsivo novo e integrar cada tela/ação aos endpoints reais; não foi iniciada nesta branch. O frontend atual segue no modelo de cofre e não deve ser apontado para esta API.
-2. Runtime local Worker/Miniflare e schema Wrangler/D1 passaram; medir CPU/latência/limites em ambiente alvo e validar todas as rotas/fluxos administrativos, pois Miniflare cobriu apenas subset representativo.
-3. Revisão criptográfica independente, cópia de recuperação custodiada e teste formal de perda/restauro ainda pendentes. A rotação versionada existe no draft e passou no harness SQLite, mas falta ensaio da rotação completa em runtime D1 e confirmação de backup independente. Aprovação expressa do modelo de confiança continua obrigatória.
-4. Cadastro/redefinição de gestor, RBAC owner/manager, sessões, revogação e limite de tentativas por IP estão implementados/testados. MFA e rate limit distribuído resistente a IP spoofing/variação de edge permanecem pendentes; revisar CORS/domínios e permissões finais.
-5. Import D1 passa bundle sintético no Miniflare. Falta cópia real cifrada autorizada para ensaio D1 isolado, revisão e aprovação de findings, e contagens reais sem PII antes de qualquer corte.
-6. Confirmar plano e quotas reais (Billing/Analytics); não houve confirmação de conta Free, consumo de Worker/D1 ou outros serviços potencialmente faturáveis. Sem upgrade/cartão.
-7. Criar export independente real, backup cifrado com revisão/data/counts, testar restauração isolada e plano de rollback com reconciliação de escrita pós-corte; scripts atuais só foram testados com SQL sintético.
-8. Verificar sincronização de todos os aparelhos administrativos antes da fotografia real. O backend só mostra o cofre sincronizado, não caches locais desconectados.
-9. Homologar experiência mobile/desktop e fluxos de aluno, matrícula/planos, cobranças, pagamentos, avaliações, backup e auditoria; teste visual autenticado ainda não existe.
-10. Fazer corte em janela controlada somente após todos os gates, backup independente validado, reconciliação integral, runtime/CI verde e nova autorização expressa. Manter original somente leitura e plano de retorno conciliável.
+A matriz persistente dos seis pacotes, evidências, gates, ações do proprietário e estimativa estão em [`FINAL_TASKFORCE_MATRIX.md`](./FINAL_TASKFORCE_MATRIX.md). Ela substitui os itens de plano antigos que diziam que a UI nova ainda não existia; a implementação candidata está neste diretório, mas homologação integral permanece aberta.
+
+Resumo ainda vigente: concluir E2E Chromium no mesmo SHA candidato e revisar screenshots; construir/testar backup e restore D1 isolado; concluir MFA/rate limiting distribuído e custódia; ensaiar migração/rollback apenas com fixture real especificamente autorizada; confirmar billing/cotas e conseguir aceite final antes de qualquer corte. Em todas as etapas, produção, D1 remoto e portal do aluno permanecem intocados.
