@@ -18,6 +18,11 @@ CREATE TABLE IF NOT EXISTS admins (
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS admin_bootstrap_state (
+  id INTEGER PRIMARY KEY CHECK (id=1),
+  admin_id TEXT NOT NULL UNIQUE REFERENCES admins(id) ON DELETE RESTRICT,
+  initialized_at TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS auth_challenges (
   id TEXT PRIMARY KEY,

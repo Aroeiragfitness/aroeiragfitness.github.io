@@ -9,12 +9,13 @@
 - O branch público contém somente código de fundação, esquema sintético e documentação; não incluir backup, export SQL, `.dev.vars`, chaves ou dados de alunos.
 - Não foi criado outro Worker ou D1 remoto. A criação de recursos remotos fica suspensa até ser comprovado o plano/limite da conta e autorizado o custo zero para esses recursos.
 - Não foi recuperado nem descriptografado cofre real. Não há acesso aos caches locais de outros aparelhos nem evidência de que todos os dispositivos sincronizaram.
-- O acesso de Cloudflare disponível mostra duas bases D1, sem subscriptions pagas retornadas; o endpoint de billing falhou e não havia permissão Analytics. **O plano ativo e o faturamento não foram comprovados.**
+- O acesso de Cloudflare disponível mostra duas bases D1, sem subscriptions pagas retornadas; o endpoint de billing falhou e a permissão Analytics não está disponível. **O plano Free e o faturamento não foram comprovados; não declarar custo zero como confirmado.**
+- Última leitura somente de metadados do cofre produtivo nesta execução: revisão 63, `updated_at` 2026-11-24 17:55:58 UTC, tamanho aproximado do registro 48,7 KB. Isso não prova que não existam edições pendentes em aparelhos fora de sincronia; nenhum dado pessoal do cofre foi baixado.
 
 ## Arquivos
 
 - `schema.sql` — esquema relacional, FKs, índices, unicidade, imutabilidade de pagamentos/reversões/auditoria e views financeiras.
-- `worker.js` — rascunho da API privada para auth, alunos, planos, matrículas, cobranças, pagamentos, estornos, alocações, avaliações, configurações e administradores. Exige APP_DATA_KEY, bootstrap secret, binding D1 e origin local. Não foi executado num runtime Workers local nesta entrega.
+- `worker.js` — rascunho da API privada para auth, alunos, planos, matrículas, cobranças, pagamentos, estornos, alocações, avaliações, configurações e administradores. Exige APP_DATA_KEY, bootstrap secret, binding D1 e origin local. Provisionamento do primeiro owner usa state singleton e batch transacional; não foi executado num runtime Cloudflare Workers nesta entrega.
 - `auth-client.js` — derivação PBKDF2 no cliente, prova HMAC de desafio único e provisionamento inicial.
 - `legacy_migration.py` / `migration_tool.py` — decriptação do formato v1 somente a partir de arquivo que a pessoa operadora forneça, normalização determinística e pacote de migração integralmente cifrado. Não escreve no D1 nem altera cofre.
 - `backup.py` — criptografa e valida um export SQL em arquivo independente usando scrypt + AES-GCM; restaura para SQL local validado, não para a produção.
@@ -24,20 +25,20 @@
 
 A classificação de campos, a diferença de confidencialidade em relação ao cofre e o risco específico de autenticação estão descritos em `DATA_CLASSIFICATION.md`. Ela é uma proposta para revisar antes de corte, não decisão de liberar PII em claro.
 
-Tabelas: `admins`, `admin_sessions`, `auth_challenges`, `auth_rate_limits`, `students`, `plans`, `memberships`, `monthly_charges`, `payments`, `payment_allocations`, `payment_reversals`, `payment_allocation_reversals`, `physical_assessments`, `settings`, `audit_log`, `schema_migrations`, `migration_runs`, `legacy_records`, `migration_findings`. Views: `v_payment_net_received`, `v_monthly_charge_balance`. Estorno de pagamento pode ser alocado a estornos de cobranças, para que saldo e status da mensalidade reabram sem apagar a transação original.
+Tabelas: `admins`, `admin_bootstrap_state`, `admin_sessions`, `auth_challenges`, `auth_rate_limits`, `students`, `plans`, `memberships`, `monthly_charges`, `payments`, `payment_allocations`, `payment_reversals`, `payment_allocation_reversals`, `physical_assessments`, `settings`, `audit_log`, `schema_migrations`, `migration_runs`, `legacy_records`, `migration_findings`. Views: `v_payment_net_received`, `v_monthly_charge_balance`. Estorno de pagamento pode ser alocado a estornos de cobranças, para que saldo e status da mensalidade reabram sem apagar a transação original.
 
 Dados pessoais do aluno, medidas de avaliação, configurações e anotações são cifrados pela aplicação com AES-256-GCM. Valores financeiros e referências operacionais ficam consultáveis no D1; o servidor passa a ter capacidade de descriptografar campos pessoais ao processá-los. Isso é uma redução relativa à cifra ponta a ponta do cofre atual e **não pode ser ativado em produção sem aprovação separada**. `APP_DATA_KEY` tem de ser segredo do Worker, não está no banco nem no Git; existe versionamento de envelope/ciphertext, mas rotação e recuperação da chave ainda precisam de procedimento formal.
 
 Verificador de senha: PBKDF2-SHA-256 com 600.000 iterações, challenge nonce de uso único e HMAC proof; senha bruta não deve trafegar ao Worker. Isso exige validação de runtime/UX e prova de compatibilidade antes de produção. A proteção contra tentativa offline continua condicionada à segurança do verificador e ao custo do KDF.
 
-Financeiro usa centavos inteiros, registros de pagamento append-only, idempotency keys e snapshot de preço/periodicidade em matrícula. Alterar vencimento não cria pagamento. Estornos são novos registros; receitas líquidas usam a view. Os gatilhos limitam alocação e estorno ao valor original.
+Financeiro usa centavos inteiros, registros de pagamento append-only, idempotency keys e snapshot de preço/periodicidade em matrícula. Alterar vencimento não cria pagamento. Estornos são novos registros; receitas líquidas usam a view. Um estorno reabre saldo de cobrança quando há alocação correspondente; para quitar de novo, registra-se um novo pagamento — não se reaproveita o recebimento já estornado. As restrições do banco limitam alocação e estorno ao valor líquido disponível.
 
 ## Validação local concluída
 
 - Python + SQLite local, sem dados reais: `python3 -m unittest -v` — **13 testes aprovados** para FKs, centavos, unicidade, imutabilidade, não gerar pagamento ao alterar vencimento, alocação acima do limite, estorno limitado com reabertura do saldo, atomicidade transacional local, preservação de campos legados, IDs estáveis e backup/migração sintéticos cifrados e recuperados.
 - **10 cenários de integração da API** executam o Worker diretamente num harness local com SQLite transacional: provisionamento/auth, leitura não autenticada bloqueada, cadastro/edição cifrados, conflito entre gravações, matrícula/plano, cobrança repetida, vencimento sem receita, pagamento idempotente, alocação/estorno com reabertura e re-alocação de saldo, rejeição de sobrealocação e logout.
 - Isso valida os fluxos do Worker sobre o contrato SQLite local; **não substitui execução no runtime Cloudflare Workers/D1**. Wrangler/Miniflare e integração remota não foram executados.
-- Um workflow CI anterior passou em run 46685759073; a revisão atual adicionou harness e testes API, então precisa aguardar novo CI aprovado antes de declarar branch inteiramente validada.
+- CI na branch `relational-foundation-v1`: duas revisões iniciais passaram (run 46685759073 e run 46689754469). Uma revisão posterior falhou no teste API de alocação por colisão de nome `amount_cents`; corrigi o SQL com a qualificação de coluna e ampliei o teste de reabertura. A revisão atual ainda aguarda nova execução CI aprovada.
 
 Não foi executado D1 remoto, benchmark real, teste biométrico/financeiro real, navegador final nem deploy.
 

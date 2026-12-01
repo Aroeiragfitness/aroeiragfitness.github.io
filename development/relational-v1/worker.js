@@ -98,14 +98,21 @@ async function route(req, env) {
   if (req.method === 'POST' && path === '/api/auth/bootstrap') {
     const supplied = req.headers.get('X-Bootstrap-Secret') || '';
     if (!env.AUTH_BOOTSTRAP_SECRET || !eq(supplied, env.AUTH_BOOTSTRAP_SECRET)) return json({ error: 'NOT_FOUND' }, 404, origin, env);
-    const count = await env.DB.prepare('SELECT COUNT(*) AS n FROM admins').first();
-    if (Number(count.n) !== 0) return json({ error: 'BOOTSTRAP_CLOSED' }, 409, origin, env);
+    const state = await env.DB.prepare('SELECT admin_id FROM admin_bootstrap_state WHERE id=1').first();
+    if (state) return json({ error: 'BOOTSTRAP_CLOSED' }, 409, origin, env);
     const b = await bodyJson(req), salt = unb64(b.salt || ''), verifier = unb64(b.passwordVerifier || ''), iterations = Number(b.iterations);
     if (typeof b.username !== 'string' || !b.username.trim() || b.username.length > 120 || salt.length !== 16 || verifier.length !== 32 || iterations !== KDF_ITERATIONS) return json({ error: 'INVALID_BOOTSTRAP' }, 400, origin, env);
     const id = uuid(), now = nowIso();
-    await env.DB.prepare(`INSERT INTO admins(id,username,password_salt,password_hash,password_algorithm,password_iterations,role,active,created_at,updated_at)
-      VALUES(?1,?2,?3,?4,'PBKDF2-SHA256',?5,'owner',1,?6,?6)`)
-      .bind(id,b.username.trim(),b.salt,b.passwordVerifier,iterations,now).run();
+    await env.DB.batch([
+      env.DB.prepare(`INSERT INTO admins(id,username,password_salt,password_hash,password_algorithm,password_iterations,role,active,created_at,updated_at)
+        SELECT ?1,?2,?3,?4,'PBKDF2-SHA256',?5,'owner',1,?6,?6 WHERE NOT EXISTS(SELECT 1 FROM admin_bootstrap_state WHERE id=1)`)
+        .bind(id,b.username.trim(),b.salt,b.passwordVerifier,iterations,now),
+      env.DB.prepare(`INSERT INTO admin_bootstrap_state(id,admin_id,initialized_at)
+        SELECT 1,?1,?2 WHERE EXISTS(SELECT 1 FROM admins WHERE id=?1) AND NOT EXISTS(SELECT 1 FROM admin_bootstrap_state WHERE id=1)
+        ON CONFLICT(id) DO NOTHING`).bind(id,now)
+    ]);
+    const confirmed=await env.DB.prepare('SELECT admin_id FROM admin_bootstrap_state WHERE id=1').first();
+    if(!confirmed||confirmed.admin_id!==id)return json({error:'BOOTSTRAP_CLOSED'},409,origin,env);
     return json({ ok: true, adminId: id }, 201, origin, env);
   }
 
@@ -452,7 +459,7 @@ async function route(req, env) {
         .bind(id,paymentId,chargeId,b.amountCents,idem,now),
       env.DB.prepare(`UPDATE monthly_charges SET status=CASE
         WHEN (SELECT COALESCE(SUM(amount_cents),0) FROM payment_allocations WHERE charge_id=?1)
-           - (SELECT COALESCE(SUM(amount_cents),0) FROM payment_allocation_reversals ar JOIN payment_allocations a ON a.id=ar.allocation_id WHERE a.charge_id=?1)>=amount_cents THEN 'paid'
+           - (SELECT COALESCE(SUM(amount_cents),0) FROM payment_allocation_reversals ar JOIN payment_allocations a ON a.id=ar.allocation_id WHERE a.charge_id=?1)>=monthly_charges.amount_cents THEN 'paid'
         WHEN (SELECT COALESCE(SUM(amount_cents),0) FROM payment_allocations WHERE charge_id=?1)
            - (SELECT COALESCE(SUM(amount_cents),0) FROM payment_allocation_reversals ar JOIN payment_allocations a ON a.id=ar.allocation_id WHERE a.charge_id=?1)>0 THEN 'partial' ELSE 'open' END, updated_at=?2 WHERE id=?1`).bind(chargeId,now),
       env.DB.prepare(a.sql).bind(...a.args)
@@ -499,7 +506,7 @@ async function route(req, env) {
     statements.push(env.DB.prepare(`INSERT INTO audit_log(id,admin_id,entity_type,entity_id,action,occurred_at,request_id,before_digest,after_digest)
       SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9 WHERE EXISTS(SELECT 1 FROM payment_reversals WHERE id=?10)`).bind(...a.args,id));
     for(const chargeId of [...new Set(checked.map(x=>x.chargeId))]) statements.push(env.DB.prepare(`UPDATE monthly_charges SET status=CASE
-      WHEN (SELECT COALESCE(SUM(a.amount_cents),0)-COALESCE((SELECT SUM(ar.amount_cents) FROM payment_allocation_reversals ar JOIN payment_allocations a2 ON a2.id=ar.allocation_id WHERE a2.charge_id=?1),0) FROM payment_allocations a WHERE a.charge_id=?1)>=amount_cents THEN 'paid'
+      WHEN (SELECT COALESCE(SUM(a.amount_cents),0)-COALESCE((SELECT SUM(ar.amount_cents) FROM payment_allocation_reversals ar JOIN payment_allocations a2 ON a2.id=ar.allocation_id WHERE a2.charge_id=?1),0) FROM payment_allocations a WHERE a.charge_id=?1)>=monthly_charges.amount_cents THEN 'paid'
       WHEN (SELECT COALESCE(SUM(a.amount_cents),0)-COALESCE((SELECT SUM(ar.amount_cents) FROM payment_allocation_reversals ar JOIN payment_allocations a2 ON a2.id=ar.allocation_id WHERE a2.charge_id=?1),0) FROM payment_allocations a WHERE a.charge_id=?1)>0 THEN 'partial' ELSE 'open' END,updated_at=?2 WHERE id=?1`).bind(chargeId,now));
     await env.DB.batch(statements);
     const saved = await env.DB.prepare('SELECT id,payment_id,amount_cents,reversed_at,request_digest FROM payment_reversals WHERE idempotency_key=?1').bind(key).first();
