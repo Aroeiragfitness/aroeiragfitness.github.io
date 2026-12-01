@@ -149,5 +149,31 @@ class BackupTests(unittest.TestCase):
   sql=b'CREATE TABLE sample(id INTEGER PRIMARY KEY, amount_cents INTEGER); INSERT INTO sample VALUES(1,6990);'
   restored,_=open_backup(seal(sql,'synthetic-safe-passphrase-678'), 'synthetic-safe-passphrase-678')
   con=sqlite3.connect(':memory:'); con.executescript(restored.decode()); self.assertEqual(con.execute('SELECT SUM(amount_cents) FROM sample').fetchone()[0],6990); con.close()
+ def test_full_relational_recovery_checks_foreign_keys_and_financial_totals(self):
+  db=sqlite3.connect(':memory:');db.row_factory=sqlite3.Row;db.execute('PRAGMA foreign_keys=ON');db.executescript(SCHEMA)
+  db.execute("INSERT INTO admins VALUES('owner-fixture','owner','salt','hash','PBKDF2-SHA256',600000,'owner',1,'2026','2026')")
+  db.execute("INSERT INTO students(id,lifecycle_status,private_data_ciphertext,private_data_iv,created_at,updated_at) VALUES('student-fixture','active','cipher','iv','2026','2026')")
+  db.execute("INSERT INTO plans(id,name,amount_cents,billing_period,created_at,updated_at) VALUES('plan-fixture','Mensal',6990,'month','2026','2026')")
+  db.execute("INSERT INTO memberships(id,student_id,plan_id,plan_name_snapshot,price_cents_snapshot,billing_period_snapshot,status,created_at,updated_at) VALUES('membership-fixture','student-fixture','plan-fixture','Mensal',6990,'month','active','2026','2026')")
+  db.execute("INSERT INTO monthly_charges(id,membership_id,period_key,due_on,amount_cents,created_at,updated_at) VALUES('charge-fixture','membership-fixture','2026-12','2026-12-10',6990,'2026','2026')")
+  db.execute("INSERT INTO payments(id,student_id,membership_id,amount_cents,received_at,method,idempotency_key,recorded_by,created_at,updated_at) VALUES('payment-fixture','student-fixture','membership-fixture',6990,'2026-12-01T12:00:00Z','pix','fixture-payment-key-0001','owner-fixture','2026','2026')")
+  db.execute("INSERT INTO payment_allocations VALUES('allocation-fixture','payment-fixture','charge-fixture',6990,'fixture-allocation-key-01','2026')")
+  db.execute("INSERT INTO payment_reversals(id,payment_id,amount_cents,reversed_at,reason_ciphertext,request_digest,idempotency_key,recorded_by,created_at) VALUES('reversal-fixture','payment-fixture',1990,'2026-12-02','cipher','digest','fixture-reversal-key-0001','owner-fixture','2026')")
+  db.execute("INSERT INTO payment_allocation_reversals VALUES('allocation-reversal-fixture','reversal-fixture','allocation-fixture',1990,'fixture-alloc-reversal-01','2026')")
+  db.execute("INSERT INTO audit_log(id,admin_id,entity_type,entity_id,action,occurred_at,request_id) VALUES('audit-fixture','owner-fixture','payment','payment-fixture','received','2026','request-fixture')")
+  def literal(value):
+   if value is None:return 'NULL'
+   if isinstance(value,bytes):return "X'"+value.hex()+"'"
+   if isinstance(value,str):return "'"+value.replace("'","''")+"'"
+   return str(value)
+  lines=[SCHEMA]
+  for table in [line.split('CREATE TABLE IF NOT EXISTS ',1)[1].split(' ',1)[0].split('(',1)[0] for line in SCHEMA.splitlines() if line.startswith('CREATE TABLE IF NOT EXISTS ')]:
+   rows=db.execute('SELECT * FROM "'+table+'"').fetchall()
+   columns=[x[1] for x in db.execute('PRAGMA table_info("'+table+'")')]
+   for row in rows:lines.append('INSERT INTO "'+table+'" ('+','.join('"'+c+'"' for c in columns)+') VALUES ('+','.join(literal(v) for v in row)+');')
+  sql=('\n'.join(lines)).encode();box=seal(sql,'synthetic-full-backup-passphrase-2026');clear,meta=open_backup(box,'synthetic-full-backup-passphrase-2026')
+  self.assertEqual(meta['foreign_key_violations'],0);self.assertEqual(meta['financial_totals_cents'],{'charges_cents':6990,'payments_gross_cents':6990,'reversals_cents':1990,'allocations_cents':6990,'allocation_reversals_cents':1990,'payments_net_cents':5000,'allocations_net_cents':5000})
+  recovered=sqlite3.connect(':memory:');recovered.execute('PRAGMA foreign_keys=ON');recovered.executescript(clear.decode());self.assertEqual(recovered.execute('PRAGMA integrity_check').fetchone()[0],'ok');self.assertEqual(recovered.execute('PRAGMA foreign_key_check').fetchall(),[]);self.assertEqual(recovered.execute('SELECT net_received_cents FROM v_payment_net_received WHERE id=?',('payment-fixture',)).fetchone()[0],5000);self.assertEqual(recovered.execute('SELECT balance_cents FROM v_monthly_charge_balance WHERE id=?',('charge-fixture',)).fetchone()[0],1990)
+  db.close();recovered.close()
 
 if __name__=='__main__': unittest.main(verbosity=2)

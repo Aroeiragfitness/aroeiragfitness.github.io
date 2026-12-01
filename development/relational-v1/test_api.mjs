@@ -52,6 +52,7 @@ async function call(path,{method='GET',token,body,headers={}}={}){
 }
 async function json(res){const text=await res.text();try{return JSON.parse(text)}catch{return {text}}}
 const report={tests:[]};
+await assert.rejects(()=>bootstrapOwner(base,'too-short-owner','short',env.AUTH_BOOTSTRAP_SECRET),/16 caracteres/);report.tests.push('initial owner bootstrap rejects passwords shorter than 16 characters before network transmission');
 const salt=randomBytes(16);const password='synthetic-local-passphrase-long-enough-2026';
 const verifier=await (await import('./auth-client.js')).derivePasswordVerifier(password,salt);
 const boot=await call('/api/auth/bootstrap',{method:'POST',headers:{'X-Bootstrap-Secret':env.AUTH_BOOTSTRAP_SECRET},body:{username:'owner',salt:Buffer.from(salt).toString('base64'),passwordVerifier:Buffer.from(verifier).toString('base64'),iterations:600000}});

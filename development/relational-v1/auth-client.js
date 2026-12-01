@@ -36,6 +36,7 @@ export async function loginWithChallenge(baseUrl, username, password) {
   return loginRes.json();
 }
 export async function bootstrapOwner(baseUrl, username, password, bootstrapSecret) {
+  if(typeof password!=='string'||password.length<16)throw new Error('A senha inicial deve ter pelo menos 16 caracteres.');
   const salt = crypto.getRandomValues(new Uint8Array(16));
   const verifier = await derivePasswordVerifier(password, salt);
   const res = await fetch(`${baseUrl}/api/auth/bootstrap`, {

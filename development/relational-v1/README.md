@@ -28,12 +28,12 @@ Arquivos de interface/teste: `admin/index.html`, `admin/admin.js`, `admin/admin.
 - `migrations/0001_initial.sql` / `0002_migration_integrity.sql` — schema base e proteção de integridade do commit de migração aplicáveis em ordem em D1 de desenvolvimento.
 - `KEY_ROTATION_RUNBOOK.md` e `.dev.vars.example` — procedimento planejado e nomes de variáveis locais; o exemplo não contém chaves válidas.
 - `runtime-tests.js` — ensaio com Miniflare e binding D1 local, incluindo auth/CRUD financeiro/importação e reconciliação sintética; o CI é a validação aplicável, pois o sandbox local não dispõe de memória para inicializar o Wasm de workerd.
-- `backup.py` — criptografa um export SQL já obtido, não faz por si só a extração do Cloudflare. O endpoint/app para exportar e restaurar backup independentemente ainda precisa de UI e validação autenticada.
+- `backup.py` — cifra export SQL completo obtido via `wrangler d1 export`, verifica hash/tag, schema fingerprint, todas as contagens, `integrity_check`, `foreign_key_check` e totais financeiros brutos/líquidos antes/depois; não extrai D1 sozinho. `d1-recovery.js`/`recovery-tests.js` fazem o ensaio de snapshot de todas as tabelas num D1 Miniflare isolado, restauram em alvo vazio, limpam sessões/challenges e comparam dados/financeiro. O procedimento de export nativo e recuperação está em `RECOVERY_RUNBOOK.md`; nenhuma restauração real foi feita.
 - `auth-client.js` — derivação PBKDF2 no cliente, prova HMAC de desafio único e provisionamento inicial.
 - `legacy_migration.py` / `migration_tool.py` — decriptação do formato v1 a partir de backup explicitamente fornecido, normalização e bundle cifrado. Preserva a data legada de pagamento sem inventar hora, e preserva campos/metadados não mapeados. Indicadores cadastrais ou de matrícula ambíguos geram findings; data vencida não cria dívida nem define status cadastral. Planos com preço/nome desconhecido ficam desativados e sinalizados.
 - `import_bundle.py` — importador transacional/idempotente para ensaio SQLite local. `d1_importer.js` acrescenta caminho D1 com manifest/triggers; passou no runtime Miniflare com bundle integral sintético. Não foi usado em D1 remoto/produtivo nem com dados reais.
 - `backup.py` — criptografa export SQL como envelope versionado scrypt + AES-GCM; autentica data, SHA-256, versão/marca de esquema, contagens de tabelas e integridade SQLite. Lê envelope v1 e grava v2. Valida antes de produzir arquivo SQL local; não restaura automaticamente no D1 nem prova backup atual da produção.
-- `test_relational.py` — testes sintéticos em SQLite local.
+- `test_relational.py` — testes sintéticos em SQLite local; atualmente 15 testes, incluindo restore relacional completo com FKs e reconciliação de estornos/netos.
 
 ## Modelo de dados
 
@@ -53,7 +53,7 @@ Financeiro usa centavos inteiros, registros de pagamento append-only, idempotenc
 - **20 cenários de integração da API** executam o Worker diretamente num harness local com SQLite transacional: bootstrap/login challenge, import D1 cifrado + replay/rejeição bloqueante, leitura privada bloqueada, CRUD cifrado e filtros, concorrência otimista, avaliações, rotação multi-chave, snapshot de plano, cobrança/recebimento e painel, concorrência/idempotência e estornos alocados, controle de administradores/redefinição/revogação, expiração de sessão e rate limit.
 - CI do Bloco 2 no run [46716508014](https://github.com/liderancaindigofabio-lab/aroeiragfitness/actions/runs/46716508014) passou no commit `fa2ce5c0…`: 14 testes Python, contrato da UI, 20 cenários da API, schema Wrangler/D1 local e Miniflare. Runtime incluiu renovação e preservação do snapshot antigo; Miniflare cobre um subset representativo.
 - A UI foi validada por sintaxe e checks de contrato (rotas, CSP, responsividade declarada e bloqueio da API legacy), não por navegação visual autenticada em desktop/celular. Rotação, ciclo de admins e settings foram testados em harness SQLite, não no Miniflare. Nenhum teste usou produção, credenciais reais ou deploy.
-- O teste de runtime usa D1 local efêmero com fixtures sintéticas; não é homologação na conta real nem valida quotas/cobrança da Cloudflare.
+- O runtime e o novo drill de backup/restore usam D1 efêmero Miniflare com fixtures sintéticas; não são homologação na conta real nem validam cotas/cobrança da Cloudflare. `SECURITY_BASELINE.md` lista controles indispensáveis/recomendados/futuros e deixa explícito que MFA e custódia real de chaves ainda não estão implementadas.
 
 Não foi executado D1 remoto, benchmark real, teste biométrico/financeiro real ou deploy. O E2E Chromium em Miniflare está sendo conduzido em CI; resultados e estado final precisam ser confirmados no run da matriz, sem inferir conclusão a partir do workflow iniciado.
 
