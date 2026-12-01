@@ -39,7 +39,7 @@ Financeiro usa centavos inteiros, registros de pagamento append-only, idempotenc
 - Python + SQLite local, sem dados reais: `python3 -m unittest -v` — **13 testes aprovados** para FKs, centavos, unicidade, imutabilidade, concorrência financeira, zero geração de dívida na migração, preservação de campos sem correspondência/metadados, findings para situação cadastral ambígua, importação sintética transacional e idempotente, cifragem/restauração e round-trip de backup.
 - **13 cenários de integração da API** executam o Worker diretamente num harness local com SQLite transacional: bootstrap único, desafio/HMAC, leitura privada bloqueada, cadastro/lista filtrada cifrados, concorrência otimista, avaliações e notas cifradas, plano vigente com snapshots, cobranças/pagamentos filtrados, resumo financeiro só de cobranças explícitas, recibo atômico, idempotência/estorno, rejeição de sobrealocação, expiração por inatividade e logout.
 - Isso valida os fluxos do Worker sobre o contrato SQLite local; **não substitui execução no runtime Cloudflare Workers/D1**. Wrangler/Miniflare e integração remota não foram executados.
-- CI da revisão atual `1caf7640…` passou no run 46699321425, incluindo sintaxe Worker/cliente, 13 testes Python de migração/esquema/backup e 13 cenários API contra adapter SQLite local.
+- CI do código de implementação `1caf7640…` passou no run 46699321425; atualização documental `0679f7e5…` também passou no run 46699559024. As verificações incluem sintaxe Worker/cliente, 13 testes Python e 13 cenários API no adapter SQLite local.
 
 Não foi executado D1 remoto, benchmark real, teste biométrico/financeiro real, navegador final nem deploy.
 
