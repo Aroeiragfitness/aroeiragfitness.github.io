@@ -3,6 +3,7 @@ from pathlib import Path
 from backup import seal, open_backup, validate_sql
 from legacy_migration import normalize_vault, parse_money_cents, valid_iso_date, FORMAT, VAULT_AAD, ITERATIONS
 from migration_tool import stage
+from import_bundle import import_bundle
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -94,6 +95,10 @@ class LegacyMigrationTests(unittest.TestCase):
   self.assertEqual(a['students'][0]['id'],b['students'][0]['id']); self.assertEqual(a['payments'],b['payments'])
   self.assertTrue(valid_iso_date('2026-02-28')); self.assertFalse(valid_iso_date('2026-02-30'))
   with self.assertRaises(ValueError): normalize_vault({'students':[]})
+  life=normalize_vault({'students':[{'id':1,'name':'Legacy pending','status':'Pendente','due':'2020-01-01'},{'id':2,'name':'Explicit inactive','active':0},{'id':3,'name':'Archived','lifecycleStatus':'arquivado'}],'history':[]})
+  self.assertEqual([x['lifecycle_status'] for x in life['students']],['active','inactive','archived'])
+  self.assertTrue(any(f['code']=='LIFECYCLE_STATUS_REQUIRES_REVIEW' for f in life['findings']))
+  self.assertEqual(life['summary']['valid_payments'],0)
  def test_encrypted_vault_to_encrypted_migration_bundle(self):
   password='synthetic-vault-password'; app_key=os.urandom(32); salt=os.urandom(16); iv=os.urandom(12)
   data={'students':[{'id':7,'name':'Synthetic Secret Name','email':'synthetic@example.invalid','plan':'Mensal','value':'69,90','due':'2026-12-15','paymentHistory':[{'date':'2026-11-15','value':'69,90','month':'NOVEMBRO'}],'evaluations':[{'id':1,'date':'2026-10-10','peso':'71','customSensitive':'retained'}]}],'history':[{'old':'legacy'}],'lastUpdate':'2026-11-24T17:55:58.810Z'}
@@ -108,15 +113,28 @@ class LegacyMigrationTests(unittest.TestCase):
    plaintext=AESGCM(app_key).decrypt(base64.b64decode(box['iv']),base64.b64decode(box['ciphertext']),aad)
    bundle=json.loads(plaintext); summary=bundle['normalized']['summary']
    self.assertEqual(summary['source_students'],1); self.assertEqual(summary['valid_payments'],1); self.assertEqual(summary['assessments'],1)
+   self.assertEqual(bundle['normalized']['payments'][0]['received_at'],'2026-11-15')
    self.assertEqual(bundle['source_revision'],'91'); self.assertIn('customSensitive',json.dumps(bundle['normalized']['archive']))
+   root_meta=[a for a in bundle['normalized']['archive'] if a['entity_type']=='legacy_root_metadata'];self.assertTrue(any(a['payload']['key']=='lastUpdate' for a in root_meta))
    self.assertTrue(report['ok'])
+   dbpath=Path(td)/'isolated.sqlite'; con=sqlite3.connect(dbpath);con.execute('PRAGMA foreign_keys=ON');con.executescript(SCHEMA)
+   con.execute("INSERT INTO admins VALUES('test-admin','owner','salt','hash','PBKDF2-SHA256',600000,'owner',1,'2026','2026')");con.commit();con.close()
+   imported=import_bundle(dbpath,out,base64.b64encode(app_key).decode(),'test-admin');self.assertTrue(imported['ok']);self.assertFalse(imported['duplicate'])
+   self.assertEqual(imported['report']['imported']['students'],1);self.assertEqual(imported['report']['imported']['payments'],1);self.assertEqual(imported['report']['imported']['physical_assessments'],1)
+   con=sqlite3.connect(dbpath);student_row=con.execute('SELECT id,private_data_ciphertext,private_data_iv FROM students').fetchone();archive_row=con.execute("SELECT migration_run_id,source_path,payload_ciphertext,payload_iv FROM legacy_records WHERE source_path='root/history'").fetchone()
+   self.assertNotIn('Synthetic Secret Name',student_row[1]);self.assertNotIn('unknownRoot',archive_row[2]);self.assertEqual(con.execute('SELECT lifecycle_status FROM students').fetchone()[0],'active');self.assertEqual(con.execute("SELECT COUNT(*) FROM migration_findings WHERE finding_code='LIFECYCLE_STATUS_REQUIRES_REVIEW'").fetchone()[0],1)
+   private=AESGCM(app_key).decrypt(base64.b64decode(student_row[2]),base64.b64decode(student_row[1]),b'AroeiraRelational:v1:'+student_row[0].encode());self.assertEqual(json.loads(private)['name'],'Synthetic Secret Name')
+   archive_plain=AESGCM(app_key).decrypt(base64.b64decode(archive_row[3]),base64.b64decode(archive_row[2]),f'AroeiraRelational:v1:legacy:{archive_row[0]}:{archive_row[1]}'.encode());self.assertIn('old',json.loads(archive_plain)[0])
+   self.assertEqual(con.execute('SELECT COUNT(*) FROM students').fetchone()[0],1);self.assertEqual(con.execute('SELECT COUNT(*) FROM monthly_charges').fetchone()[0],0);con.close()
+   replay=import_bundle(dbpath,out,base64.b64encode(app_key).decode(),'test-admin');self.assertTrue(replay['duplicate'])
+   con=sqlite3.connect(dbpath);self.assertEqual(con.execute('SELECT COUNT(*) FROM students').fetchone()[0],1);self.assertEqual(con.execute('SELECT COUNT(*) FROM payments').fetchone()[0],1);con.close()
 
 class BackupTests(unittest.TestCase):
  def test_encrypted_backup_roundtrip_and_integrity(self):
   sql=b'CREATE TABLE t(id INTEGER PRIMARY KEY,value TEXT); INSERT INTO t VALUES(1,"synthetic");'
   box=seal(sql,'a-long-synthetic-passphrase-123')
   out,meta=open_backup(box,'a-long-synthetic-passphrase-123')
-  self.assertEqual(out,sql); self.assertEqual(validate_sql(out),'ok')
+  self.assertEqual(out,sql); self.assertEqual(validate_sql(out),'ok'); self.assertEqual(meta['record_counts'],{'t':1}); self.assertEqual(meta['schema_version'],None); self.assertEqual(len(meta['schema_fingerprint_sha256']),64)
   with self.assertRaises(Exception): open_backup(box,'wrong-passphrase')
   damaged=bytearray(box); damaged[-4]^=1
   with self.assertRaises(Exception): open_backup(bytes(damaged),'a-long-synthetic-passphrase-123')

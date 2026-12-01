@@ -90,20 +90,35 @@ def normalize_vault(data):
         seen[old]=uid
         name=str(s.get('name',s.get('nome','')) or '').strip()
         if not name: findings.append({'severity':'blocking','code':'STUDENT_NAME_MISSING','source_path':path})
-        students.append({'id':uid,'legacy_id':legacy_id,'lifecycle_status':'active','private_data':{
+        raw_lifecycle=s.get('lifecycleStatus',s.get('lifecycle_status',s.get('active',s.get('isActive',s.get('status')))))
+        if isinstance(raw_lifecycle,bool): lifecycle='active' if raw_lifecycle else 'inactive'
+        elif type(raw_lifecycle) is int and raw_lifecycle in (0,1): lifecycle='active' if raw_lifecycle==1 else 'inactive'
+        else:
+            lifecycle_text=str(raw_lifecycle or '').strip().casefold()
+            lifecycle_map={'active':'active','ativo':'active','true':'active','inativo':'inactive','inactive':'inactive','false':'inactive','archived':'archived','arquivado':'archived'}
+            lifecycle=lifecycle_map.get(lifecycle_text,'active')
+            if lifecycle_text not in lifecycle_map: findings.append({'severity':'review','code':'LIFECYCLE_STATUS_REQUIRES_REVIEW','source_path':path})
+        students.append({'id':uid,'legacy_id':legacy_id,'lifecycle_status':lifecycle,'private_data':{
           'name':name,'email':str(s.get('email','') or '').strip(),'phone':str(s.get('phone',s.get('telefone','')) or '').strip(),
-          'legacy_fields':{k:v for k,v in s.items() if k not in {'id','name','nome','email','phone','telefone','plan','plano','value','valor','due','vencimento','payment','status','paymentHistory','evaluations','gymHistory'}}}})
+          'legacy_fields':{k:v for k,v in s.items() if k not in {'id','name','nome','email','phone','telefone','plan','plano','value','valor','due','vencimento','payment','status','paymentHistory','evaluations','gymHistory','lifecycleStatus','lifecycle_status','active','isActive'}}}})
         archive.append({'entity_type':'student','legacy_entity_id':legacy_id,'source_path':path,'payload':s})
-        pname=str(s.get('plan',s.get('plano','')) or '').strip(); amount=parse_money_cents(s.get('value',s.get('valor',0)))
+        pname=str(s.get('plan',s.get('plano','')) or '').strip(); raw_amount=s.get('value',s.get('valor')); amount=parse_money_cents(raw_amount)
         membership=None
-        if pname or amount is not None or s.get('due') or s.get('vencimento'):
+        if pname or amount is not None or raw_amount is not None or s.get('due') or s.get('vencimento'):
+            plan_active=amount is not None and bool(pname)
+            if amount is None: findings.append({'severity':'blocking','code':'PLAN_PRICE_REQUIRES_REVIEW','source_path':path})
+            if not pname: findings.append({'severity':'blocking','code':'PLAN_NAME_REQUIRES_REVIEW','source_path':path})
             amount=0 if amount is None else amount
+            period=period_from_name(pname)
+            if period=='custom': findings.append({'severity':'review','code':'PLAN_PERIOD_REQUIRES_REVIEW','source_path':path})
             pkey=f'{pname.casefold()}|{amount}'; pid=stable_id('plan',pkey)
-            plans.setdefault(pkey,{'id':pid,'legacy_name_key':pkey,'name':pname or 'Plano legado sem nome','amount_cents':amount,'billing_period':period_from_name(pname),'period_count':1})
+            plans.setdefault(pkey,{'id':pid,'legacy_name_key':pkey,'name':pname or 'Plano legado sem nome','amount_cents':amount,'billing_period':period,'period_count':1,'active':plan_active})
             mid=stable_id('membership',legacy_id)
-            due=s.get('due',s.get('vencimento')); due=due if valid_iso_date(due) else None
+            due=s.get('due',s.get('vencimento')); raw_due=due; due=due if valid_iso_date(due) else None
+            if raw_due and due is None: findings.append({'severity':'review','code':'MEMBERSHIP_DUE_DATE_REQUIRES_REVIEW','source_path':path})
+            findings.append({'severity':'review','code':'MEMBERSHIP_STATUS_REQUIRES_REVIEW','source_path':path})
             membership={'id':mid,'student_id':uid,'plan_id':pid,'plan_name_snapshot':pname or 'Plano legado sem nome','price_cents_snapshot':amount,
-              'billing_period_snapshot':period_from_name(pname),'starts_on':None,'ends_on':None,'next_due_on':due,'status':'active','legacy_id':f'membership:{legacy_id}'}
+              'billing_period_snapshot':period,'starts_on':None,'ends_on':None,'next_due_on':due,'status':'active','legacy_id':f'membership:{legacy_id}'}
             memberships.append(membership)
         history=s.get('paymentHistory') if isinstance(s.get('paymentHistory'),list) else []
         local_sigs=set()
@@ -118,7 +133,7 @@ def normalize_vault(data):
                 findings.append({'severity':'blocking','code':'PAYMENT_REQUIRES_REVIEW','source_path':source}); continue
             pid=stable_id('payment',f'{legacy_id}:{j}:{sig}')
             payments.append({'id':pid,'legacy_id':f'{legacy_id}:{j}','idempotency_key':f'legacy-{pid}','student_id':uid,
-              'membership_id':membership['id'] if membership else None,'amount_cents':cents,'received_at':f'{date}T00:00:00.000Z','method':'legacy_unknown','status':'received','source_path':source})
+              'membership_id':membership['id'] if membership else None,'amount_cents':cents,'received_at':date,'method':'legacy_unknown','status':'received','source_path':source})
         for j,e in enumerate(s.get('evaluations') if isinstance(s.get('evaluations'),list) else []):
             if not isinstance(e,dict): e={'legacy_value':e}
             source=f'{path}/evaluations/{j}'; archive.append({'entity_type':'assessment_legacy_raw','legacy_entity_id':legacy_id,'source_path':source,'payload':e})
@@ -130,6 +145,8 @@ def normalize_vault(data):
         for j,item in enumerate(s.get('gymHistory') if isinstance(s.get('gymHistory'),list) else []):
             archive.append({'entity_type':'legacy_history','legacy_entity_id':legacy_id,'source_path':f'{path}/gymHistory/{j}','payload':item})
     archive.append({'entity_type':'legacy_root','legacy_entity_id':None,'source_path':'root/history','payload':data['history']})
+    for i,key in enumerate(sorted((k for k in data if k not in {'students','history'}),key=str)):
+        archive.append({'entity_type':'legacy_root_metadata','legacy_entity_id':None,'source_path':f'root/metadata/{i}','payload':{'key':key,'value':data[key]}})
     total=sum(p['amount_cents'] for p in payments)
     summary={'source_students':len(data['students']),'normalized_students':len(students),'plans':len(plans),'memberships':len(memberships),
       'valid_payments':len(payments),'valid_payment_cents':total,'assessments':len(assessments),'archived_payloads':len(archive),
