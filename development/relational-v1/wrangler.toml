@@ -9,6 +9,7 @@ workers_dev = false
 binding = "DB"
 database_name = "aroeira-gfitness-relational-local"
 database_id = "00000000-0000-4000-8000-000000000001"
+migrations_dir = "migrations"
 
 [vars]
 ALLOWED_ORIGIN = "http://localhost:8788"

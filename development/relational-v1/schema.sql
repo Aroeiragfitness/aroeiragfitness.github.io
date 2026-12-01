@@ -1,5 +1,3 @@
-PRAGMA foreign_keys = ON;
-
 CREATE TABLE IF NOT EXISTS schema_migrations (
   version TEXT PRIMARY KEY,
   checksum_sha256 TEXT NOT NULL,
@@ -247,6 +245,31 @@ CREATE TABLE IF NOT EXISTS migration_findings (
 );
 CREATE INDEX IF NOT EXISTS idx_migration_findings_run ON migration_findings(migration_run_id, severity);
 
+CREATE TABLE IF NOT EXISTS migration_verification (
+  migration_run_id TEXT NOT NULL REFERENCES migration_runs(id) ON DELETE RESTRICT,
+  entity_type TEXT NOT NULL CHECK(entity_type IN ('students','plans','memberships','payments','physical_assessments','legacy_records','migration_findings')),
+  expected_ids_json TEXT NOT NULL CHECK(json_valid(expected_ids_json)),
+  expected_count INTEGER NOT NULL CHECK(expected_count>=0),
+  expected_cents INTEGER NOT NULL DEFAULT 0 CHECK(expected_cents>=0),
+  PRIMARY KEY(migration_run_id,entity_type)
+);
+CREATE TRIGGER IF NOT EXISTS migration_commit_integrity
+BEFORE UPDATE OF status ON migration_runs
+WHEN NEW.status='committed' AND OLD.status!='committed'
+BEGIN
+  SELECT CASE WHEN (SELECT COUNT(*) FROM migration_verification WHERE migration_run_id=NEW.id)!=7 THEN RAISE(ABORT,'migration_manifest_incomplete') END;
+  SELECT CASE WHEN (SELECT expected_count FROM migration_verification WHERE migration_run_id=NEW.id AND entity_type='students') != (SELECT COUNT(*) FROM json_each((SELECT expected_ids_json FROM migration_verification WHERE migration_run_id=NEW.id AND entity_type='students')) j JOIN students t ON t.id=j.value) THEN RAISE(ABORT,'migration_students_mismatch') END;
+  SELECT CASE WHEN (SELECT expected_count FROM migration_verification WHERE migration_run_id=NEW.id AND entity_type='plans') != (SELECT COUNT(*) FROM json_each((SELECT expected_ids_json FROM migration_verification WHERE migration_run_id=NEW.id AND entity_type='plans')) j JOIN plans t ON t.id=j.value) THEN RAISE(ABORT,'migration_plans_mismatch') END;
+  SELECT CASE WHEN (SELECT expected_count FROM migration_verification WHERE migration_run_id=NEW.id AND entity_type='memberships') != (SELECT COUNT(*) FROM json_each((SELECT expected_ids_json FROM migration_verification WHERE migration_run_id=NEW.id AND entity_type='memberships')) j JOIN memberships t ON t.id=j.value) THEN RAISE(ABORT,'migration_memberships_mismatch') END;
+  SELECT CASE WHEN (SELECT expected_count FROM migration_verification WHERE migration_run_id=NEW.id AND entity_type='payments') != (SELECT COUNT(*) FROM json_each((SELECT expected_ids_json FROM migration_verification WHERE migration_run_id=NEW.id AND entity_type='payments')) j JOIN payments t ON t.id=j.value) THEN RAISE(ABORT,'migration_payments_mismatch') END;
+  SELECT CASE WHEN (SELECT expected_cents FROM migration_verification WHERE migration_run_id=NEW.id AND entity_type='payments') != COALESCE((SELECT SUM(t.amount_cents) FROM json_each((SELECT expected_ids_json FROM migration_verification WHERE migration_run_id=NEW.id AND entity_type='payments')) j JOIN payments t ON t.id=j.value),0) THEN RAISE(ABORT,'migration_payment_total_mismatch') END;
+  SELECT CASE WHEN (SELECT expected_count FROM migration_verification WHERE migration_run_id=NEW.id AND entity_type='physical_assessments') != (SELECT COUNT(*) FROM json_each((SELECT expected_ids_json FROM migration_verification WHERE migration_run_id=NEW.id AND entity_type='physical_assessments')) j JOIN physical_assessments t ON t.id=j.value) THEN RAISE(ABORT,'migration_assessments_mismatch') END;
+  SELECT CASE WHEN (SELECT expected_count FROM migration_verification WHERE migration_run_id=NEW.id AND entity_type='legacy_records') != (SELECT COUNT(*) FROM legacy_records WHERE migration_run_id=NEW.id) THEN RAISE(ABORT,'migration_legacy_records_mismatch') END;
+  SELECT CASE WHEN (SELECT expected_count FROM migration_verification WHERE migration_run_id=NEW.id AND entity_type='migration_findings') != (SELECT COUNT(*) FROM migration_findings WHERE migration_run_id=NEW.id) THEN RAISE(ABORT,'migration_findings_mismatch') END;
+  SELECT CASE WHEN EXISTS(SELECT 1 FROM memberships m JOIN json_each((SELECT expected_ids_json FROM migration_verification WHERE migration_run_id=NEW.id AND entity_type='memberships')) j ON m.id=j.value LEFT JOIN students s ON s.id=m.student_id LEFT JOIN plans p ON p.id=m.plan_id WHERE s.id IS NULL OR p.id IS NULL) THEN RAISE(ABORT,'migration_relationship_mismatch') END;
+  SELECT CASE WHEN EXISTS(SELECT 1 FROM payments p JOIN json_each((SELECT expected_ids_json FROM migration_verification WHERE migration_run_id=NEW.id AND entity_type='payments')) j ON p.id=j.value LEFT JOIN students s ON s.id=p.student_id LEFT JOIN memberships m ON m.id=p.membership_id WHERE s.id IS NULL OR (p.membership_id IS NOT NULL AND m.id IS NULL)) THEN RAISE(ABORT,'migration_payment_relationship_mismatch') END;
+END;
+
 CREATE TRIGGER IF NOT EXISTS payment_allocation_idempotency_guard
 BEFORE INSERT ON payment_allocations
 WHEN EXISTS(SELECT 1 FROM payment_allocations WHERE idempotency_key=NEW.idempotency_key)
@@ -305,13 +328,17 @@ BEGIN
     THEN RAISE(ABORT, 'payment_overreversed') END;
 END;
 CREATE TRIGGER IF NOT EXISTS payment_reversal_immutable
-BEFORE UPDATE ON payment_reversals BEGIN SELECT RAISE(ABORT, 'reversals_are_immutable'); END;
+BEFORE UPDATE ON payment_reversals
+WHEN NOT (NEW.id IS OLD.id AND NEW.payment_id IS OLD.payment_id AND NEW.amount_cents IS OLD.amount_cents AND NEW.reversed_at IS OLD.reversed_at AND NEW.reason_ciphertext IS NOT OLD.reason_ciphertext AND NEW.request_digest IS OLD.request_digest AND NEW.idempotency_key IS OLD.idempotency_key AND NEW.recorded_by IS OLD.recorded_by AND NEW.created_at IS OLD.created_at)
+BEGIN SELECT RAISE(ABORT, 'reversals_are_immutable_except_ciphertext_rotation'); END;
 CREATE TRIGGER IF NOT EXISTS payment_reversal_no_delete
 BEFORE DELETE ON payment_reversals BEGIN SELECT RAISE(ABORT, 'reversals_are_immutable'); END;
 CREATE TRIGGER IF NOT EXISTS payments_no_delete
 BEFORE DELETE ON payments BEGIN SELECT RAISE(ABORT, 'payments_are_immutable'); END;
 CREATE TRIGGER IF NOT EXISTS payments_no_update
-BEFORE UPDATE ON payments BEGIN SELECT RAISE(ABORT, 'payments_are_immutable_use_reversal'); END;
+BEFORE UPDATE ON payments
+WHEN NOT (NEW.id IS OLD.id AND NEW.student_id IS OLD.student_id AND NEW.membership_id IS OLD.membership_id AND NEW.amount_cents IS OLD.amount_cents AND NEW.currency IS OLD.currency AND NEW.received_at IS OLD.received_at AND NEW.method IS OLD.method AND NEW.status IS OLD.status AND NEW.idempotency_key IS OLD.idempotency_key AND NEW.external_reference IS OLD.external_reference AND NEW.notes_ciphertext IS NOT OLD.notes_ciphertext AND NEW.recorded_by IS OLD.recorded_by AND NEW.created_at IS OLD.created_at AND NEW.updated_at IS OLD.updated_at AND NEW.legacy_id IS OLD.legacy_id)
+BEGIN SELECT RAISE(ABORT, 'payments_are_immutable_except_ciphertext_rotation'); END;
 CREATE TRIGGER IF NOT EXISTS allocations_no_update
 BEFORE UPDATE ON payment_allocations BEGIN SELECT RAISE(ABORT, 'allocations_are_immutable'); END;
 CREATE TRIGGER IF NOT EXISTS allocations_no_delete

@@ -24,10 +24,17 @@ jobs:
         with:
           python-version: '3.12'
       - name: Check Worker and client JS syntax
-        run: cd development/relational-v1 && node --check worker.js && node --check auth-client.js
-      - name: Install test dependency
-        run: python -m pip install -r development/relational-v1/requirements.txt
+        run: cd development/relational-v1 && npm run check:worker
+      - name: Install runtime and Python test dependencies
+        run: |
+          cd development/relational-v1
+          npm install --no-audit --no-fund
+          python -m pip install -r requirements.txt
       - name: Run synthetic schema, migration and backup tests
         run: cd development/relational-v1 && python -m unittest -v test_relational.py
       - name: Run Worker API integration tests against local SQLite adapter
-        run: cd development/relational-v1 && node test_api.mjs
+        run: cd development/relational-v1 && npm run test:api
+      - name: Apply schema to local Wrangler D1
+        run: cd development/relational-v1 && npm run test:wrangler
+      - name: Run Worker on Miniflare with the D1 runtime binding
+        run: cd development/relational-v1 && npm run test:runtime

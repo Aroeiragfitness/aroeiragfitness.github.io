@@ -1,0 +1,7 @@
+# Copy to ignored .dev.vars only for local tests; replace with fresh, locally generated base64 keys.
+# Never commit actual secrets or send them in chat.
+APP_DATA_KEY=BASE64_32_BYTE_KEY
+AUDIT_HMAC_KEY=BASE64_RANDOM_KEY_AT_LEAST_32_BYTES
+RATE_LIMIT_PEPPER=BASE64_RANDOM_KEY_AT_LEAST_32_BYTES
+AUTH_BOOTSTRAP_SECRET=LOCAL_ONE_TIME_LONG_RANDOM_SECRET
+ALLOWED_ORIGIN=http://localhost:8788

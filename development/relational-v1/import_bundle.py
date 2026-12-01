@@ -111,6 +111,16 @@ def import_bundle(database,bundle_path,app_key_b64,admin_id):
                 found.extend(r[0] for r in db.execute(f'SELECT id FROM {table} WHERE id IN ({placeholders})',chunk).fetchall())
             if len(found)!=len(ids): raise ValueError(f'post-import row verification failed: {label}')
             local[label]=len(found)
+        verification={
+          'students':([x['id'] for x in n['students']],0),
+          'plans':([x['id'] for x in n['plans']],0),
+          'memberships':([x['id'] for x in n['memberships']],0),
+          'payments':([x['id'] for x in n['payments']],int(n['summary']['valid_payment_cents'])),
+          'physical_assessments':([x['id'] for x in n['assessments']],0),
+          'legacy_records':([stable_import_id(run_id,x['source_path']) for x in n['archive']],0),
+          'migration_findings':([stable_import_id(run_id,f'finding:{i}') for i,_ in enumerate(n['findings'])],0)}
+        for entity,(ids,total) in verification.items():
+            db.execute('INSERT INTO migration_verification(migration_run_id,entity_type,expected_ids_json,expected_count,expected_cents) VALUES(?,?,?,?,?)',(run_id,entity,json.dumps(ids,separators=(',',':')),len(ids),total))
         fk=db.execute('PRAGMA foreign_key_check').fetchone()
         if fk: raise ValueError('post-import foreign-key verification failed')
         payment_ids=[x['id'] for x in n['payments']];imported_total=0

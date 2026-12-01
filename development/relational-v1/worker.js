@@ -1,4 +1,5 @@
 'use strict';
+import { importEncryptedMigrationBundle } from './d1_importer.js';
 
 // Relational v1 foundation. This Worker is NOT deployed to production.
 // It requires AUTH_BOOTSTRAP_SECRET and a 32-byte base64 APP_DATA_KEY.
@@ -31,18 +32,18 @@ function headers(origin, env) {
   };
   if (origin && origin === env.ALLOWED_ORIGIN) {
     h['Access-Control-Allow-Origin'] = env.ALLOWED_ORIGIN;
-    h['Access-Control-Allow-Methods'] = 'GET,POST,PATCH,OPTIONS';
+    h['Access-Control-Allow-Methods'] = 'GET,POST,PUT,PATCH,DELETE,OPTIONS';
     h['Access-Control-Allow-Headers'] = 'Authorization,Content-Type,Idempotency-Key,If-Match,X-Bootstrap-Secret';
     h['Access-Control-Max-Age'] = '600'; h.Vary = 'Origin';
   }
   return h;
 }
 function json(body, status, origin, env) { return new Response(JSON.stringify(body), { status, headers: headers(origin, env) }); }
-async function bodyJson(req) {
+async function bodyJson(req,maxBytes=128*1024) {
   const length=Number(req.headers.get('Content-Length')||0);
-  if(length>128*1024) throw new Error('PAYLOAD_TOO_LARGE');
+  if(length>maxBytes) throw new Error('PAYLOAD_TOO_LARGE');
   const text = await req.text();
-  if (encoder.encode(text).length > 128 * 1024) throw new Error('PAYLOAD_TOO_LARGE');
+  if (encoder.encode(text).length > maxBytes) throw new Error('PAYLOAD_TOO_LARGE');
   try { return JSON.parse(text || '{}'); } catch { throw new Error('INVALID_JSON'); }
 }
 function validDate(s) {
@@ -51,22 +52,35 @@ function validDate(s) {
   return !Number.isNaN(d.getTime())&&d.toISOString().slice(0,10)===s;
 }
 function cents(v) { return Number.isSafeInteger(v) && v >= 0; }
-async function appKey(env) {
-  if (!env.APP_DATA_KEY) throw new Error('APP_DATA_KEY_NOT_CONFIGURED');
-  const raw = unb64(env.APP_DATA_KEY);
-  if (raw.length !== 32) throw new Error('APP_DATA_KEY_INVALID');
-  return crypto.subtle.importKey('raw', raw, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+function keyring(env){
+  let keys={};if(env.APP_DATA_KEYS){try{keys=JSON.parse(env.APP_DATA_KEYS)}catch{throw new Error('APP_DATA_KEYS_INVALID')}}
+  if(env.APP_DATA_KEY&&!keys['1'])keys['1']=env.APP_DATA_KEY;
+  for(const [v,value] of Object.entries(env))if(/^APP_DATA_KEY_V[1-9][0-9]*$/.test(v))keys[v.slice('APP_DATA_KEY_V'.length)]=value;
+  return keys;
 }
-async function encryptJson(value, entityId, env) {
-  const key = await appKey(env), iv = crypto.getRandomValues(new Uint8Array(12));
-  const aad = encoder.encode(`AroeiraRelational:v1:${entityId}`);
-  const data = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: aad }, key, encoder.encode(JSON.stringify(value)));
-  return { ciphertext: b64(new Uint8Array(data)), iv: b64(iv), version: 1 };
+function currentKeyVersion(env){const v=Number(env.APP_DATA_CURRENT_VERSION||1);if(!Number.isSafeInteger(v)||v<1||v>99)throw new Error('APP_DATA_CURRENT_VERSION_INVALID');return v;}
+async function appKey(env,version=currentKeyVersion(env)) {
+  const encoded=keyring(env)[String(version)]||env[`APP_DATA_KEY_V${version}`];if(!encoded)throw new Error(`APP_DATA_KEY_VERSION_UNAVAILABLE_${version}`);
+  const raw=unb64(encoded);if(raw.length!==32)throw new Error(`APP_DATA_KEY_VERSION_INVALID_${version}`);
+  return crypto.subtle.importKey('raw',raw,{name:'AES-GCM'},false,['encrypt','decrypt']);
 }
-async function decryptJson(ciphertext, iv, entityId, env) {
-  const key = await appKey(env), aad = encoder.encode(`AroeiraRelational:v1:${entityId}`);
-  const data = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(iv), additionalData: aad }, key, unb64(ciphertext));
+async function encryptJson(value,entityId,env) {
+  const version=currentKeyVersion(env),key=await appKey(env,version),iv=crypto.getRandomValues(new Uint8Array(12));
+  const aad=encoder.encode(`AroeiraRelational:v1:${entityId}`);
+  const data=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:aad},key,encoder.encode(JSON.stringify(value)));
+  return {ciphertext:b64(new Uint8Array(data)),iv:b64(iv),version};
+}
+async function decryptJson(ciphertext,iv,entityId,env,version=1) {
+  const key=await appKey(env,Number(version)||1),aad=encoder.encode(`AroeiraRelational:v1:${entityId}`);
+  const data=await crypto.subtle.decrypt({name:'AES-GCM',iv:unb64(iv),additionalData:aad},key,unb64(ciphertext));
   return JSON.parse(decoder.decode(data));
+}
+async function reencryptBox(box,entityId,env){
+  if(!box||typeof box!=='object'||!box.ciphertext||!box.iv)return null;
+  const version=Number(box.version||box.encryption_version||1),current=currentKeyVersion(env);if(version>=current)return null;
+  const value=await decryptJson(box.ciphertext,box.iv,entityId,env,version),next=await encryptJson(value,entityId,env);
+  const plain=encoder.encode(JSON.stringify(value)),hash=await digest(plain),payloadDigest=Array.from(hash,x=>x.toString(16).padStart(2,'0')).join('');
+  return {ciphertext:next.ciphertext,iv:next.iv,version:next.version,encryption_version:next.version,payload_digest:payloadDigest};
 }
 const SESSION_IDLE_MS = 30 * 60_000;
 const SESSION_TOUCH_MS = 5 * 60_000;
@@ -93,7 +107,12 @@ function auditStmt(actor, entityType, entityId, action, requestId, beforeDigest,
   return { sql: `INSERT INTO audit_log(id,admin_id,entity_type,entity_id,action,occurred_at,request_id,before_digest,after_digest)
     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)`, args: [uuid(), actor.admin_id, entityType, entityId, action, nowIso(), requestId, beforeDigest, afterDigest] };
 }
-async function recordHash(value) { return b64(await digest(JSON.stringify(value))); }
+async function recordHash(value,env) {
+  if(!env?.AUDIT_HMAC_KEY)throw new Error('AUDIT_HMAC_KEY_NOT_CONFIGURED');
+  const raw=unb64(env.AUDIT_HMAC_KEY);if(raw.length<32)throw new Error('AUDIT_HMAC_KEY_INVALID');
+  const key=await crypto.subtle.importKey('raw',raw,{name:'HMAC',hash:'SHA-256'},false,['sign']);
+  return b64(new Uint8Array(await crypto.subtle.sign('HMAC',key,encoder.encode(JSON.stringify(value)))));
+}
 async function requireActor(req, env) { return session(req, env); }
 
 async function route(req, env) {
@@ -132,7 +151,8 @@ async function route(req, env) {
     const body = await bodyJson(req), username = String(body.username || '').trim().slice(0, 120);
     if (!username) return json({ error: 'INVALID_REQUEST' }, 400, origin, env);
     const ip = req.headers.get('CF-Connecting-IP') || 'unknown';
-    const ipHash = b64(await digest(`${env.RATE_LIMIT_PEPPER || env.APP_DATA_KEY || 'local'}:${ip}`));
+    if(!env.RATE_LIMIT_PEPPER||unb64(env.RATE_LIMIT_PEPPER).length<32)return json({error:'AUTH_NOT_CONFIGURED'},503,origin,env);
+    const ipHash = b64(await digest(`${env.RATE_LIMIT_PEPPER}:${ip}`));
     const previous = await env.DB.prepare('SELECT attempts,reset_at FROM auth_rate_limits WHERE ip_hash=?1').bind(ipHash).first();
     const now = Date.now();
     if (previous && Date.parse(previous.reset_at) > now && Number(previous.attempts) >= 8) return json({ error: 'RATE_LIMITED' }, 429, origin, env);
@@ -150,11 +170,11 @@ async function route(req, env) {
   }
   if (req.method === 'POST' && path === '/api/auth/login') {
     const body = await bodyJson(req), username = String(body.username || '').trim().slice(0, 120);
-    const challenge = await env.DB.prepare('SELECT * FROM auth_challenges WHERE id=?1 AND username=?2 AND expires_at>?3').bind(String(body.challengeId || ''), username, nowIso()).first();
+    const challenge = await env.DB.prepare('DELETE FROM auth_challenges WHERE id=?1 AND username=?2 AND expires_at>?3 RETURNING *').bind(String(body.challengeId || ''), username, nowIso()).first();
     if (!challenge) return json({ error: 'INVALID_CREDENTIALS' }, 401, origin, env);
-    await env.DB.prepare('DELETE FROM auth_challenges WHERE id=?1').bind(challenge.id).run();
     const admin = await env.DB.prepare('SELECT * FROM admins WHERE username=?1 AND active=1').bind(username).first();
-    if (challenge.ip_hash !== b64(await digest(`${env.RATE_LIMIT_PEPPER || env.APP_DATA_KEY || 'local'}:${req.headers.get('CF-Connecting-IP') || 'unknown'}`))) return json({ error: 'INVALID_CREDENTIALS' }, 401, origin, env);
+    if(!env.RATE_LIMIT_PEPPER||unb64(env.RATE_LIMIT_PEPPER).length<32)return json({error:'AUTH_NOT_CONFIGURED'},503,origin,env);
+    if (challenge.ip_hash !== b64(await digest(`${env.RATE_LIMIT_PEPPER}:${req.headers.get('CF-Connecting-IP') || 'unknown'}`))) return json({ error: 'INVALID_CREDENTIALS' }, 401, origin, env);
     let valid = false;
     if (admin && Number(admin.password_iterations) === KDF_ITERATIONS) {
       try {
@@ -194,6 +214,32 @@ async function route(req, env) {
     return json({asOf,timezone:'America/Sao_Paulo',students:Object.fromEntries(students.results.map(x=>[x.status,Number(x.count)])),outstanding:Object.fromEntries(balances.results.map(x=>[x.status,{count:Number(x.count),balanceCents:Number(x.balance_cents)}])),overdue:{count:Number(overdue.count),balanceCents:Number(overdue.balance_cents)},upcoming7Days:{count:Number(upcoming.count),balanceCents:Number(upcoming.balance_cents)},received:{monthCents:Number(revenue.month_cents),yearCents:Number(revenue.year_cents)},note:'Finance status is derived only from explicitly recorded charges and net receipts. No charge is inferred from a past due date.'},200,origin,env);
   }
 
+  if(path==='/api/security/key-rotation'&&req.method==='GET'){
+    if(actor.role!=='owner')return json({error:'FORBIDDEN'},403,origin,env);
+    const current=currentKeyVersion(env);await appKey(env,current);
+    const counts={};
+    const queries={students:'SELECT COUNT(*) AS n FROM students WHERE encryption_version<?1',physicalAssessments:'SELECT COUNT(*) AS n FROM physical_assessments WHERE encryption_version<?1',settings:'SELECT COUNT(*) AS n FROM settings WHERE encryption_version<?1',legacyRecords:'SELECT COUNT(*) AS n FROM legacy_records WHERE encryption_version<?1',planDescriptions:"SELECT COUNT(*) AS n FROM plans WHERE description_ciphertext IS NOT NULL AND COALESCE(json_extract(description_ciphertext,'$.version'),1)<?1",paymentNotes:"SELECT COUNT(*) AS n FROM payments WHERE notes_ciphertext IS NOT NULL AND COALESCE(json_extract(notes_ciphertext,'$.version'),1)<?1",reversalReasons:"SELECT COUNT(*) AS n FROM payment_reversals WHERE COALESCE(json_extract(reason_ciphertext,'$.version'),json_extract(reason_ciphertext,'$.encryption_version'),1)<?1",migrationFindingDetails:"SELECT COUNT(*) AS n FROM migration_findings WHERE details_ciphertext IS NOT NULL AND COALESCE(json_extract(details_ciphertext,'$.version'),json_extract(details_ciphertext,'$.encryption_version'),1)<?1"};
+    for(const [name,sql] of Object.entries(queries))counts[name]=Number((await env.DB.prepare(sql).bind(current).first()).n);
+    return json({currentVersion:current,remaining:counts,totalRemaining:Object.values(counts).reduce((a,b)=>a+b,0),oldKeysMustRemainAvailable:true},200,origin,env);
+  }
+  if(path==='/api/security/key-rotation'&&req.method==='POST'){
+    if(actor.role!=='owner')return json({error:'FORBIDDEN'},403,origin,env);
+    const current=currentKeyVersion(env);await appKey(env,current);const b=await bodyJson(req),limit=Math.max(1,Math.min(4,Number(b.limit)||2)),now=nowIso(),updates=[],rotated={};
+    const rows=async(sql,...args)=>(await env.DB.prepare(sql).bind(...args).all()).results;
+    const note=async(name,items,make)=>{rotated[name]=0;for(const row of items){const stmt=await make(row);if(stmt){updates.push(stmt);rotated[name]++;}}};
+    await note('students',await rows('SELECT id,private_data_ciphertext,private_data_iv,encryption_version,row_version FROM students WHERE encryption_version<?1 ORDER BY id LIMIT ?2',current,limit),async r=>{const z=await reencryptBox({ciphertext:r.private_data_ciphertext,iv:r.private_data_iv,version:r.encryption_version},r.id,env);return z&&env.DB.prepare('UPDATE students SET private_data_ciphertext=?1,private_data_iv=?2,encryption_version=?3,row_version=row_version+1,updated_at=?4 WHERE id=?5 AND encryption_version=?6 AND row_version=?7').bind(z.ciphertext,z.iv,z.version,now,r.id,r.encryption_version,r.row_version);});
+    await note('physicalAssessments',await rows('SELECT id,measurements_ciphertext,measurements_iv,encryption_version,notes_ciphertext FROM physical_assessments WHERE encryption_version<?1 ORDER BY id LIMIT ?2',current,limit),async r=>{const z=await reencryptBox({ciphertext:r.measurements_ciphertext,iv:r.measurements_iv,version:r.encryption_version},r.id,env);if(!z)return null;let notes=r.notes_ciphertext;if(notes){const old=JSON.parse(notes),next=await reencryptBox(old,`${r.id}:notes`,env);if(next)notes=JSON.stringify(next);}return env.DB.prepare('UPDATE physical_assessments SET measurements_ciphertext=?1,measurements_iv=?2,encryption_version=?3,notes_ciphertext=?4 WHERE id=?5 AND encryption_version=?6 AND measurements_ciphertext=?7').bind(z.ciphertext,z.iv,z.version,notes,r.id,r.encryption_version,r.measurements_ciphertext);});
+    await note('settings',await rows('SELECT setting_key,value_ciphertext,value_iv,encryption_version,row_version FROM settings WHERE encryption_version<?1 ORDER BY setting_key LIMIT ?2',current,limit),async r=>{const z=await reencryptBox({ciphertext:r.value_ciphertext,iv:r.value_iv,version:r.encryption_version},r.setting_key,env);return z&&env.DB.prepare('UPDATE settings SET value_ciphertext=?1,value_iv=?2,encryption_version=?3,row_version=row_version+1,updated_at=?4 WHERE setting_key=?5 AND encryption_version=?6 AND row_version=?7').bind(z.ciphertext,z.iv,z.version,now,r.setting_key,r.encryption_version,r.row_version);});
+    await note('plans',await rows("SELECT id,description_ciphertext,row_version FROM plans WHERE description_ciphertext IS NOT NULL AND COALESCE(json_extract(description_ciphertext,'$.version'),1)<?1 ORDER BY id LIMIT ?2",current,limit),async r=>{const old=JSON.parse(r.description_ciphertext),z=await reencryptBox(old,`${r.id}:description`,env);return z&&env.DB.prepare('UPDATE plans SET description_ciphertext=?1,row_version=row_version+1,updated_at=?2 WHERE id=?3 AND row_version=?4 AND description_ciphertext=?5').bind(JSON.stringify(z),now,r.id,r.row_version,r.description_ciphertext);});
+    await note('payments',await rows("SELECT id,notes_ciphertext FROM payments WHERE notes_ciphertext IS NOT NULL AND COALESCE(json_extract(notes_ciphertext,'$.version'),1)<?1 ORDER BY id LIMIT ?2",current,limit),async r=>{const old=JSON.parse(r.notes_ciphertext),z=await reencryptBox(old,r.id,env);return z&&env.DB.prepare('UPDATE payments SET notes_ciphertext=?1 WHERE id=?2 AND notes_ciphertext=?3').bind(JSON.stringify(z),r.id,r.notes_ciphertext);});
+    await note('reversals',await rows("SELECT id,reason_ciphertext FROM payment_reversals WHERE COALESCE(json_extract(reason_ciphertext,'$.version'),json_extract(reason_ciphertext,'$.encryption_version'),1)<?1 ORDER BY id LIMIT ?2",current,limit),async r=>{const old=JSON.parse(r.reason_ciphertext),z=await reencryptBox(old,r.id,env);return z&&env.DB.prepare('UPDATE payment_reversals SET reason_ciphertext=?1 WHERE id=?2 AND reason_ciphertext=?3').bind(JSON.stringify(z),r.id,r.reason_ciphertext);});
+    await note('legacyRecords',await rows('SELECT id,migration_run_id,source_path,payload_ciphertext,payload_iv,encryption_version FROM legacy_records WHERE encryption_version<?1 ORDER BY id LIMIT ?2',current,limit),async r=>{const z=await reencryptBox({ciphertext:r.payload_ciphertext,iv:r.payload_iv,version:r.encryption_version},`legacy:${r.migration_run_id}:${r.source_path}`,env);return z&&env.DB.prepare('UPDATE legacy_records SET payload_ciphertext=?1,payload_iv=?2,encryption_version=?3 WHERE id=?4 AND encryption_version=?5 AND payload_ciphertext=?6').bind(z.ciphertext,z.iv,z.version,r.id,r.encryption_version,r.payload_ciphertext);});
+    await note('migrationFindings',await rows("SELECT id,details_ciphertext FROM migration_findings WHERE details_ciphertext IS NOT NULL AND COALESCE(json_extract(details_ciphertext,'$.version'),json_extract(details_ciphertext,'$.encryption_version'),1)<?1 ORDER BY id LIMIT ?2",current,limit),async r=>{const old=JSON.parse(r.details_ciphertext),z=await reencryptBox(old,`finding:${r.id}`,env);return z&&env.DB.prepare('UPDATE migration_findings SET details_ciphertext=?1 WHERE id=?2 AND details_ciphertext=?3').bind(JSON.stringify(z),r.id,r.details_ciphertext);});
+    if(!updates.length)return json({ok:true,currentVersion:current,rotated,remaining:0},200,origin,env);
+    const rid=uuid(),before=await recordHash({keyVersionLessThan:current},env),after=await recordHash(rotated,env),a=auditStmt(actor,'cryptographic_key','rotation','batch_reencrypted',rid,before,after);
+    updates.push(env.DB.prepare(a.sql).bind(...a.args));await env.DB.batch(updates);
+    return json({ok:true,currentVersion:current,rotated,totalRotated:Object.values(rotated).reduce((x,y)=>x+y,0),note:'Keep all prior key versions until remaining=0 and an independent recovery copy has been verified.'},200,origin,env);
+  }
   if (path === '/api/physical-assessments' && req.method === 'GET') {
     const studentId = String(url.searchParams.get('studentId') || '');
     const limit = Math.max(1, Math.min(100, Number(url.searchParams.get('limit')) || 50));
@@ -201,8 +247,8 @@ async function route(req, env) {
       FROM physical_assessments WHERE (?1='' OR student_id=?1) ORDER BY assessed_on DESC LIMIT ?2`).bind(studentId,limit).all();
     const items=[];
     for (const r of results) {
-      const measurements=await decryptJson(r.measurements_ciphertext,r.measurements_iv,r.id,env);
-      let notes='';if(r.notes_ciphertext){const box=JSON.parse(r.notes_ciphertext);notes=(await decryptJson(box.ciphertext,box.iv,`${r.id}:notes`,env)).notes||'';}
+      const measurements=await decryptJson(r.measurements_ciphertext,r.measurements_iv,r.id,env,r.encryption_version);
+      let notes='';if(r.notes_ciphertext){const box=JSON.parse(r.notes_ciphertext);notes=(await decryptJson(box.ciphertext,box.iv,`${r.id}:notes`,env,box.version)).notes||'';}
       items.push({id:r.id,studentId:r.student_id,assessedOn:r.assessed_on,measurements,notes,createdAt:r.created_at,legacyId:r.legacy_id});
     }
     return json({items},200,origin,env);
@@ -212,7 +258,7 @@ async function route(req, env) {
     if (!/^[0-9a-f-]{36}$/i.test(String(b.studentId||'')) || !validDate(b.assessedOn) || !b.measurements || typeof b.measurements!=='object' || Array.isArray(b.measurements)) return json({error:'INVALID_ASSESSMENT'},400,origin,env);
     if (!await env.DB.prepare("SELECT id FROM students WHERE id=?1 AND lifecycle_status!='archived'").bind(b.studentId).first()) return json({error:'STUDENT_NOT_FOUND'},404,origin,env);
     const measures=await encryptJson(b.measurements,id,env), notes=b.notes?await encryptJson({notes:String(b.notes).slice(0,2000)},`${id}:notes`,env):null;
-    const a=auditStmt(actor,'physical_assessment',id,'created',requestId,null,await recordHash({studentId:b.studentId,assessedOn:b.assessedOn}));
+    const a=auditStmt(actor,'physical_assessment',id,'created',requestId,null,await recordHash({studentId:b.studentId,assessedOn:b.assessedOn},env));
     await env.DB.batch([
       env.DB.prepare(`INSERT INTO physical_assessments(id,student_id,assessed_on,measurements_ciphertext,measurements_iv,encryption_version,notes_ciphertext,recorded_by,created_at)
        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)`).bind(id,b.studentId,b.assessedOn,measures.ciphertext,measures.iv,measures.version,notes?JSON.stringify(notes):null,actor.admin_id,now),
@@ -222,17 +268,17 @@ async function route(req, env) {
   }
   if (path === '/api/settings' && req.method === 'GET') {
     if(actor.role!=='owner') return json({error:'FORBIDDEN'},403,origin,env);
-    const {results}=await env.DB.prepare('SELECT setting_key,value_ciphertext,value_iv,updated_at,row_version FROM settings ORDER BY setting_key').all();
-    const items=[]; for(const r of results) items.push({key:r.setting_key,value:await decryptJson(r.value_ciphertext,r.value_iv,r.setting_key,env),updatedAt:r.updated_at,rowVersion:r.row_version});
+    const {results}=await env.DB.prepare('SELECT setting_key,value_ciphertext,value_iv,encryption_version,updated_at,row_version FROM settings ORDER BY setting_key').all();
+    const items=[]; for(const r of results) items.push({key:r.setting_key,value:await decryptJson(r.value_ciphertext,r.value_iv,r.setting_key,env,r.encryption_version),updatedAt:r.updated_at,rowVersion:r.row_version});
     return json({items},200,origin,env);
   }
   if (path === '/api/settings' && req.method === 'PUT') {
     if(actor.role!=='owner') return json({error:'FORBIDDEN'},403,origin,env);
     const b=await bodyJson(req); if(typeof b.key!=='string'||! /^[a-z][a-z0-9_.-]{1,79}$/i.test(b.key)||b.value===undefined||!Number.isSafeInteger(b.rowVersion)||b.rowVersion<0) return json({error:'INVALID_SETTING'},400,origin,env);
-    const old=await env.DB.prepare('SELECT row_version,value_ciphertext,value_iv FROM settings WHERE setting_key=?1').bind(b.key).first();
+    const old=await env.DB.prepare('SELECT row_version,value_ciphertext,value_iv,encryption_version FROM settings WHERE setting_key=?1').bind(b.key).first();
     if(Number(old?.row_version||0)!==b.rowVersion) return json({error:'CONFLICT',rowVersion:Number(old?.row_version||0)},409,origin,env);
-    const enc=await encryptJson(b.value,b.key,env),now=nowIso(),rid=uuid(),after=await recordHash(b.value);
-    const a=auditStmt(actor,'setting',b.key,old?'updated':'created',rid,old?await recordHash(await decryptJson(old.value_ciphertext,old.value_iv,b.key,env)):null,after);
+    const enc=await encryptJson(b.value,b.key,env),now=nowIso(),rid=uuid(),after=await recordHash(b.value,env);
+    const a=auditStmt(actor,'setting',b.key,old?'updated':'created',rid,old?await recordHash(await decryptJson(old.value_ciphertext,old.value_iv,b.key,env,old.encryption_version),env):null,after);
     const mutation=old
       ?env.DB.prepare(`UPDATE settings SET value_ciphertext=?1,value_iv=?2,encryption_version=?3,updated_by=?4,updated_at=?5,row_version=row_version+1 WHERE setting_key=?6 AND row_version=?7`)
         .bind(enc.ciphertext,enc.iv,enc.version,actor.admin_id,now,b.key,b.rowVersion)
@@ -247,6 +293,28 @@ async function route(req, env) {
     const current=await env.DB.prepare('SELECT row_version FROM settings WHERE setting_key=?1').bind(b.key).first();
     return json({key:b.key,rowVersion:current.row_version,updatedAt:now},200,origin,env);
   }
+  if(path==='/api/migrations/import'&&req.method==='POST'){
+    if(actor.role!=='owner')return json({error:'FORBIDDEN'},403,origin,env);
+    const b=await bodyJson(req,8*1024*1024);if(!b.bundle||typeof b.bundle!=='object')return json({error:'INVALID_MIGRATION_BUNDLE'},400,origin,env);
+    try{const result=await importEncryptedMigrationBundle(env.DB,b.bundle,env,actor);return json(result,result.duplicate?200:201,origin,env)}catch(error){
+      const clientErrors=['INVALID_MIGRATION_ENVELOPE','INVALID_MIGRATION_SHAPE','INVALID_STUDENTS_ID','INVALID_PLANS_ID','INVALID_MEMBERSHIPS_ID','INVALID_PAYMENTS_ID','INVALID_ASSESSMENTS_ID','INVALID_STUDENT','INVALID_PLAN','INVALID_MEMBERSHIP','INVALID_PAYMENT','INVALID_ASSESSMENT','INVALID_ARCHIVE_PATHS','INVALID_FINDINGS','MIGRATION_TOTAL_MISMATCH','MIGRATION_DIGEST_MISMATCH','BLOCKING_FINDINGS_PRESENT'];
+      if(error?.message==='OWNER_REQUIRED')return json({error:'FORBIDDEN'},403,origin,env);
+      if(clientErrors.includes(error?.message))return json({error:error.message},409,origin,env);
+      throw error;
+    }
+  }
+  if(path==='/api/migrations'&&req.method==='GET'){
+    if(actor.role!=='owner')return json({error:'FORBIDDEN'},403,origin,env);
+    const limit=Math.max(1,Math.min(50,Number(url.searchParams.get('limit'))||20)),{results}=await env.DB.prepare('SELECT id,source_format,source_revision,source_digest,status,started_at,finished_at,report_json FROM migration_runs ORDER BY started_at DESC LIMIT ?1').bind(limit).all();
+    return json({items:results.map(x=>({id:x.id,sourceFormat:x.source_format,sourceRevision:x.source_revision,sourceDigest:x.source_digest,status:x.status,startedAt:x.started_at,finishedAt:x.finished_at,report:JSON.parse(x.report_json||'{}')}))},200,origin,env);
+  }
+  const migrationMatch=path.match(/^\/api\/migrations\/([0-9a-f-]{36})$/i);
+  if(migrationMatch&&req.method==='GET'){
+    if(actor.role!=='owner')return json({error:'FORBIDDEN'},403,origin,env);
+    const run=await env.DB.prepare('SELECT id,source_format,source_revision,source_digest,status,started_at,finished_at,report_json FROM migration_runs WHERE id=?1').bind(migrationMatch[1]).first();if(!run)return json({error:'NOT_FOUND'},404,origin,env);
+    const {results}=await env.DB.prepare('SELECT severity,finding_code,COUNT(*) AS count FROM migration_findings WHERE migration_run_id=?1 GROUP BY severity,finding_code ORDER BY severity,finding_code').bind(run.id).all();
+    return json({id:run.id,sourceFormat:run.source_format,sourceRevision:run.source_revision,sourceDigest:run.source_digest,status:run.status,startedAt:run.started_at,finishedAt:run.finished_at,report:JSON.parse(run.report_json||'{}'),findings:results.map(x=>({severity:x.severity,code:x.finding_code,count:Number(x.count)}))},200,origin,env);
+  }
   if(path==='/api/admins'&&req.method==='GET'){
     if(actor.role!=='owner') return json({error:'FORBIDDEN'},403,origin,env);
     const {results}=await env.DB.prepare('SELECT id,username,role,active,created_at,updated_at FROM admins ORDER BY username').all(); return json({items:results},200,origin,env);
@@ -255,19 +323,64 @@ async function route(req, env) {
     if(actor.role!=='owner') return json({error:'FORBIDDEN'},403,origin,env);
     const b=await bodyJson(req),salt=unb64(b.salt||''),verifier=unb64(b.passwordVerifier||''),iterations=Number(b.iterations);
     if(typeof b.username!=='string'||!b.username.trim()||b.username.length>120||salt.length!==16||verifier.length!==32||iterations!==KDF_ITERATIONS||!['owner','manager'].includes(b.role)) return json({error:'INVALID_ADMIN'},400,origin,env);
-    const id=uuid(),now=nowIso(),rid=uuid(),a=auditStmt(actor,'admin',id,'created',rid,null,await recordHash({username:b.username.trim(),role:b.role}));
+    const id=uuid(),now=nowIso(),rid=uuid(),a=auditStmt(actor,'admin',id,'created',rid,null,await recordHash({username:b.username.trim(),role:b.role},env));
     await env.DB.batch([
       env.DB.prepare(`INSERT INTO admins(id,username,password_salt,password_hash,password_algorithm,password_iterations,role,active,created_at,updated_at) VALUES(?1,?2,?3,?4,'PBKDF2-SHA256',?5,?6,1,?7,?7)`).bind(id,b.username.trim(),b.salt,b.passwordVerifier,iterations,b.role,now),
       env.DB.prepare(a.sql).bind(...a.args)
     ]);
-    return json({id,username:b.username.trim(),role:b.role,active:true,createdAt:now},201,origin,env);
+    return json({id,username:b.username.trim(),role:b.role,active:true,createdAt:now,updatedAt:now},201,origin,env);
+  }
+  const adminMatch=path.match(/^\/api\/admins\/([0-9a-f-]{36})(?:\/(sessions))?$/i);
+  if(adminMatch&&req.method==='GET'&&adminMatch[2]){
+    if(actor.role!=='owner')return json({error:'FORBIDDEN'},403,origin,env);
+    const target=adminMatch[1],{results}=await env.DB.prepare('SELECT id,created_at,expires_at,last_seen_at,revoked_at FROM admin_sessions WHERE admin_id=?1 ORDER BY created_at DESC LIMIT 200').bind(target).all();
+    return json({items:results.map(x=>({id:x.id,createdAt:x.created_at,expiresAt:x.expires_at,lastSeenAt:x.last_seen_at,revokedAt:x.revoked_at,active:!x.revoked_at&&Date.parse(x.expires_at)>Date.now()}))},200,origin,env);
+  }
+  if(adminMatch&&req.method==='DELETE'&&adminMatch[2]){
+    if(actor.role!=='owner')return json({error:'FORBIDDEN'},403,origin,env);
+    const target=adminMatch[1],now=nowIso(),rid=uuid(),a=auditStmt(actor,'admin',target,'sessions_revoked',rid,null,await recordHash({targetAdminId:target,revokedAt:now},env));
+    const mutation=env.DB.prepare('UPDATE admin_sessions SET revoked_at=?1 WHERE admin_id=?2 AND revoked_at IS NULL').bind(now,target);
+    const audit=env.DB.prepare(`INSERT INTO audit_log(id,admin_id,entity_type,entity_id,action,occurred_at,request_id,before_digest,after_digest) SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9 WHERE EXISTS(SELECT 1 FROM admins WHERE id=?4)`).bind(...a.args);
+    await env.DB.batch([mutation,audit]);return json({ok:true,adminId:target,revokedAt:now},200,origin,env);
+  }
+  if(adminMatch&&req.method==='PATCH'&&!adminMatch[2]){
+    if(actor.role!=='owner')return json({error:'FORBIDDEN'},403,origin,env);
+    const target=adminMatch[1],b=await bodyJson(req),old=await env.DB.prepare('SELECT id,username,role,active,updated_at FROM admins WHERE id=?1').bind(target).first();
+    if(!old)return json({error:'NOT_FOUND'},404,origin,env);
+    if(typeof b.expectedUpdatedAt!=='string'||b.expectedUpdatedAt!==old.updated_at)return json({error:'CONFLICT',updatedAt:old.updated_at},409,origin,env);
+    if((b.role!==undefined&&!['owner','manager'].includes(b.role))||(b.active!==undefined&&typeof b.active!=='boolean')||b.role===undefined&&b.active===undefined&&b.passwordVerifier===undefined)return json({error:'INVALID_ADMIN_UPDATE'},400,origin,env);
+    if(target===actor.admin_id&&b.active===false)return json({error:'CANNOT_DEACTIVATE_CURRENT_ADMIN'},409,origin,env);
+    const changingPassword=b.passwordVerifier!==undefined||b.salt!==undefined;
+    if(changingPassword&&(typeof b.passwordVerifier!=='string'||typeof b.salt!=='string'||unb64(b.salt).length!==16||unb64(b.passwordVerifier).length!==32||Number(b.iterations)!==KDF_ITERATIONS))return json({error:'INVALID_PASSWORD_VERIFIER'},400,origin,env);
+    const nextRole=b.role??old.role,nextActive=b.active===undefined?Boolean(old.active):b.active,now=new Date(Math.max(Date.now(),Date.parse(old.updated_at)+1)).toISOString(),rid=uuid();
+    if(old.role==='owner'&&old.active===1&&(nextRole!=='owner'||!nextActive)){
+      const owners=await env.DB.prepare("SELECT COUNT(*) AS n FROM admins WHERE role='owner' AND active=1 AND id!=?1").bind(target).first();
+      if(Number(owners.n)<1)return json({error:'LAST_ACTIVE_OWNER'},409,origin,env);
+    }
+    const before=await recordHash({role:old.role,active:old.active===1,updatedAt:old.updated_at},env);
+    const after=await recordHash({role:nextRole,active:nextActive,passwordChanged:changingPassword,updatedAt:now},env);
+    const a=auditStmt(actor,'admin',target,changingPassword?'credentials_or_access_updated':'access_updated',rid,before,after);
+    const sql=changingPassword
+      ?`UPDATE admins SET role=?1,active=?2,password_salt=?3,password_hash=?4,password_iterations=?5,updated_at=?6 WHERE id=?7 AND updated_at=?8 AND (role!='owner' OR active=0 OR (?1='owner' AND ?2=1) OR EXISTS(SELECT 1 FROM admins o WHERE o.role='owner' AND o.active=1 AND o.id!=?7))`
+      :`UPDATE admins SET role=?1,active=?2,updated_at=?3 WHERE id=?4 AND updated_at=?5 AND (role!='owner' OR active=0 OR (?1='owner' AND ?2=1) OR EXISTS(SELECT 1 FROM admins o WHERE o.role='owner' AND o.active=1 AND o.id!=?4))`;
+    const mutation=changingPassword
+      ?env.DB.prepare(sql).bind(nextRole,nextActive?1:0,b.salt,b.passwordVerifier,KDF_ITERATIONS,now,target,old.updated_at)
+      :env.DB.prepare(sql).bind(nextRole,nextActive?1:0,now,target,old.updated_at);
+    const revoke=(changingPassword||!nextActive)
+      ?env.DB.prepare('UPDATE admin_sessions SET revoked_at=?1 WHERE admin_id=?2 AND revoked_at IS NULL AND EXISTS(SELECT 1 FROM admins WHERE id=?2 AND updated_at=?1)').bind(now,target)
+      :env.DB.prepare('SELECT 1').bind();
+    const audit=env.DB.prepare(`INSERT INTO audit_log(id,admin_id,entity_type,entity_id,action,occurred_at,request_id,before_digest,after_digest) SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9 WHERE EXISTS(SELECT 1 FROM admins WHERE id=?4 AND updated_at=?10)`).bind(...a.args,now);
+    await env.DB.batch([mutation,revoke,audit]);
+    const saved=await env.DB.prepare('SELECT id,username,role,active,updated_at FROM admins WHERE id=?1').bind(target).first();
+    if(!saved||saved.updated_at!==now)return json({error:old.role==='owner'&&old.active===1&&(!nextActive||nextRole!=='owner')?'LAST_ACTIVE_OWNER':'CONFLICT'},409,origin,env);
+    return json({id:saved.id,username:saved.username,role:saved.role,active:!!saved.active,updatedAt:saved.updated_at,sessionsRevoked:changingPassword||!nextActive},200,origin,env);
   }
   if (path === '/api/plans' && req.method === 'GET') {
     const { results } = await env.DB.prepare(`SELECT p.id,p.name,p.description_ciphertext,p.amount_cents,p.billing_period,p.period_count,p.valid_from,p.valid_until,p.active,p.created_at,p.updated_at,p.row_version,
       (SELECT COUNT(DISTINCT m.student_id) FROM memberships m WHERE m.plan_id=p.id) AS linked_students
       FROM plans p ORDER BY p.active DESC,p.name`).all();
     const today=nowIso().slice(0,10),items=[];
-    for(const p of results){let description='';if(p.description_ciphertext){const enc=JSON.parse(p.description_ciphertext);description=(await decryptJson(enc.ciphertext,enc.iv,`${p.id}:description`,env)).description||'';}
+    for(const p of results){let description='';if(p.description_ciphertext){const enc=JSON.parse(p.description_ciphertext);description=(await decryptJson(enc.ciphertext,enc.iv,`${p.id}:description`,env,enc.version)).description||'';}
       items.push({...p,description,active:Boolean(p.active),available:Boolean(p.active)&&(!p.valid_from||p.valid_from<=today)&&(!p.valid_until||p.valid_until>=today),amountCents:Number(p.amount_cents),rowVersion:Number(p.row_version),linkedStudents:Number(p.linked_students)});}
     return json({ items }, 200, origin, env);
   }
@@ -280,12 +393,12 @@ async function route(req, env) {
     const period=b.billingPeriod===undefined?old.billing_period:b.billingPeriod,periodCount=b.periodCount===undefined?Number(old.period_count):b.periodCount;
     if(b.active!==undefined&&typeof b.active!=='boolean')return json({error:'INVALID_PLAN'},400,origin,env);
     const active=b.active===undefined?Number(old.active):Number(b.active),validFrom=b.validFrom===undefined?old.valid_from:b.validFrom,validUntil=b.validUntil===undefined?old.valid_until:b.validUntil;
-    let previousDescription='';if(old.description_ciphertext){const enc=JSON.parse(old.description_ciphertext);previousDescription=(await decryptJson(enc.ciphertext,enc.iv,`${id}:description`,env)).description||'';}
+    let previousDescription='';if(old.description_ciphertext){const enc=JSON.parse(old.description_ciphertext);previousDescription=(await decryptJson(enc.ciphertext,enc.iv,`${id}:description`,env,enc.version)).description||'';}
     const description=b.description===undefined?previousDescription:String(b.description).trim();
     if(!name||name.length>80||!cents(amount)||!['day','week','month','year','custom'].includes(period)||!Number.isSafeInteger(periodCount)||periodCount<1||periodCount>365||description.length>1000||(validFrom&&!validDate(validFrom))||(validUntil&&!validDate(validUntil))||(validFrom&&validUntil&&validUntil<validFrom))return json({error:'INVALID_PLAN'},400,origin,env);
     const descriptionEncrypted=description?JSON.stringify(await encryptJson({description},`${id}:description`,env)):null;
-    const now=nowIso(),rid=uuid(),before=await recordHash({name:old.name,amountCents:old.amount_cents,billingPeriod:old.billing_period,periodCount:old.period_count,active:old.active,validFrom:old.valid_from,validUntil:old.valid_until,description:previousDescription});
-    const after=await recordHash({name,amountCents:amount,billingPeriod:period,periodCount,active,validFrom,validUntil,description});const a=auditStmt(actor,'plan',id,'updated',rid,before,after);
+    const now=nowIso(),rid=uuid(),before=await recordHash({name:old.name,amountCents:old.amount_cents,billingPeriod:old.billing_period,periodCount:old.period_count,active:old.active,validFrom:old.valid_from,validUntil:old.valid_until,description:previousDescription},env);
+    const after=await recordHash({name,amountCents:amount,billingPeriod:period,periodCount,active,validFrom,validUntil,description},env);const a=auditStmt(actor,'plan',id,'updated',rid,before,after);
     await env.DB.batch([
       env.DB.prepare('UPDATE plans SET name=?1,description_ciphertext=?2,amount_cents=?3,billing_period=?4,period_count=?5,valid_from=?6,valid_until=?7,active=?8,updated_at=?9,row_version=row_version+1 WHERE id=?10 AND row_version=?11').bind(name,descriptionEncrypted,amount,period,periodCount,validFrom,validUntil,active,now,id,b.rowVersion),
       env.DB.prepare(`INSERT INTO audit_log(id,admin_id,entity_type,entity_id,action,occurred_at,request_id,before_digest,after_digest)
@@ -302,7 +415,7 @@ async function route(req, env) {
     if (typeof b.name !== 'string' || !b.name.trim() || b.name.length > 80 || !cents(b.amountCents) || !['day','week','month','year','custom'].includes(b.billingPeriod) || !Number.isSafeInteger(periodCount) || periodCount<1 || periodCount>365 || description.length>1000 || (b.validFrom&&!validDate(b.validFrom)) || (b.validUntil&&!validDate(b.validUntil)) || (b.validFrom&&b.validUntil&&b.validUntil<b.validFrom)) return json({ error: 'INVALID_PLAN' }, 400, origin, env);
     const record = { name: b.name.trim(), amountCents: b.amountCents, billingPeriod: b.billingPeriod, periodCount, validFrom:b.validFrom||null,validUntil:b.validUntil||null,description };
     const enc=description?JSON.stringify(await encryptJson({description},`${id}:description`,env)):null;
-    const a = auditStmt(actor, 'plan', id, 'created', requestId, null, await recordHash(record));
+    const a = auditStmt(actor, 'plan', id, 'created', requestId, null, await recordHash(record,env));
     await env.DB.batch([
       env.DB.prepare(`INSERT INTO plans(id,name,description_ciphertext,amount_cents,billing_period,period_count,valid_from,valid_until,active,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,1,?9,?9)`)
         .bind(id, record.name,enc,record.amountCents,record.billingPeriod,record.periodCount,record.validFrom,record.validUntil,now),
@@ -332,7 +445,7 @@ async function route(req, env) {
       planNameSnapshot=b.planNameSnapshot.trim();priceCents=b.priceCents;billingPeriod=b.billingPeriod;
     }
     const record = { studentId: b.studentId, planId: b.planId || null, planNameSnapshot,priceCents,billingPeriod,periodCountSnapshot,startsOn: b.startsOn || null, nextDueOn: b.nextDueOn || null };
-    const a = auditStmt(actor, 'membership', id, 'created', requestId, null, await recordHash(record));
+    const a = auditStmt(actor, 'membership', id, 'created', requestId, null, await recordHash(record,env));
     await env.DB.batch([
       env.DB.prepare(`INSERT INTO memberships(id,student_id,plan_id,plan_name_snapshot,price_cents_snapshot,billing_period_snapshot,period_count_snapshot,starts_on,ends_on,next_due_on,status,created_at,updated_at)
         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,NULL,?9,'active',?10,?10)`)
@@ -354,8 +467,8 @@ async function route(req, env) {
       else{const p=await env.DB.prepare('SELECT id,name,amount_cents,billing_period,period_count,valid_from,valid_until,active FROM plans WHERE id=?1').bind(b.planId).first(),today=nowIso().slice(0,10);if(!p||Number(p.active)!==1||(p.valid_from&&p.valid_from>today)||(p.valid_until&&p.valid_until<today))return json({error:'PLAN_NOT_AVAILABLE'},409,origin,env);planId=p.id;planName=p.name;price=Number(p.amount_cents);period=p.billing_period;periodCount=Number(p.period_count);}
     }
     const due=b.nextDueOn===undefined?old.next_due_on:b.nextDueOn,status=b.status||old.status,now=nowIso(),rid=uuid();
-    const before=await recordHash({planId:old.plan_id,planName:old.plan_name_snapshot,priceCents:old.price_cents_snapshot,billingPeriod:old.billing_period_snapshot,periodCount:old.period_count_snapshot,nextDueOn:old.next_due_on,status:old.status});
-    const after=await recordHash({planId,planName,priceCents:price,billingPeriod:period,periodCount,nextDueOn:due,status});
+    const before=await recordHash({planId:old.plan_id,planName:old.plan_name_snapshot,priceCents:old.price_cents_snapshot,billingPeriod:old.billing_period_snapshot,periodCount:old.period_count_snapshot,nextDueOn:old.next_due_on,status:old.status},env);
+    const after=await recordHash({planId,planName,priceCents:price,billingPeriod:period,periodCount,nextDueOn:due,status},env);
     const a=auditStmt(actor,'membership',id,'updated',rid,before,after);
     await env.DB.batch([
       env.DB.prepare(`UPDATE memberships SET plan_id=?1,plan_name_snapshot=?2,price_cents_snapshot=?3,billing_period_snapshot=?4,period_count_snapshot=?5,next_due_on=?6,status=?7,updated_at=?8,row_version=row_version+1 WHERE id=?9 AND row_version=?10`)
@@ -383,7 +496,7 @@ async function route(req, env) {
     if (!membership) return json({ error: 'MEMBERSHIP_NOT_FOUND' }, 404, origin, env);
     const amountCents=b.amountCents===undefined?Number(membership.price_cents_snapshot):b.amountCents;
     if(!Number.isSafeInteger(amountCents)||amountCents<0||amountCents!==Number(membership.price_cents_snapshot)) return json({error:'CHARGE_AMOUNT_MUST_MATCH_MEMBERSHIP_PRICE'},409,origin,env);
-    const a = auditStmt(actor, 'monthly_charge', id, 'created', requestId, null, await recordHash({ membershipId: b.membershipId, periodKey: b.periodKey, dueOn: b.dueOn, amountCents }));
+    const a = auditStmt(actor, 'monthly_charge', id, 'created', requestId, null, await recordHash({ membershipId: b.membershipId, periodKey: b.periodKey, dueOn: b.dueOn, amountCents },env));
     await env.DB.batch([
       env.DB.prepare(`INSERT INTO monthly_charges(id,membership_id,period_key,due_on,amount_cents,status,created_at,updated_at)
         VALUES(?1,?2,?3,?4,?5,'open',?6,?6) ON CONFLICT(membership_id,period_key) DO NOTHING`)
@@ -406,13 +519,13 @@ async function route(req, env) {
     const { results } = await env.DB.prepare(`SELECT * FROM students WHERE (?1='all' OR (?1='nonarchived' AND lifecycle_status!='archived') OR lifecycle_status=?1)
       ORDER BY updated_at DESC LIMIT ?2 OFFSET ?3`).bind(status,limit,offset).all();
     const items = [];
-    for (const r of results) items.push({ id: r.id, legacyId: r.legacy_id, status: r.lifecycle_status, rowVersion: r.row_version, createdAt: r.created_at, updatedAt: r.updated_at, ...await decryptJson(r.private_data_ciphertext, r.private_data_iv, r.id, env) });
+    for (const r of results) items.push({ id: r.id, legacyId: r.legacy_id, status: r.lifecycle_status, rowVersion: r.row_version, createdAt: r.created_at, updatedAt: r.updated_at, ...await decryptJson(r.private_data_ciphertext, r.private_data_iv, r.id, env, r.encryption_version) });
     return json({ items, limit, offset }, 200, origin, env);
   }
   if (path === '/api/students' && req.method === 'POST') {
     const b = await bodyJson(req), id = uuid(), requestId = uuid();
     if (!b.data || typeof b.data !== 'object' || Array.isArray(b.data) || typeof b.data.name !== 'string' || !b.data.name.trim() || b.data.name.length > 120 || (b.data.email && (typeof b.data.email!=='string' || b.data.email.length>254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(b.data.email))) || (b.data.phone && (typeof b.data.phone!=='string' || b.data.phone.length>30))) return json({ error: 'INVALID_STUDENT' }, 400, origin, env);
-    const enc = await encryptJson(b.data, id, env), now = nowIso(), after = await recordHash(b.data);
+    const enc = await encryptJson(b.data, id, env), now = nowIso(), after = await recordHash(b.data,env);
     const a = auditStmt(actor, 'student', id, 'created', requestId, null, after);
     await env.DB.batch([
       env.DB.prepare(`INSERT INTO students(id,lifecycle_status,private_data_ciphertext,private_data_iv,encryption_version,created_at,updated_at)
@@ -427,8 +540,8 @@ async function route(req, env) {
     if (!old) return json({ error: 'NOT_FOUND' }, 404, origin, env);
     if (!Number.isSafeInteger(b.rowVersion) || Number(old.row_version) !== b.rowVersion) return json({ error: 'CONFLICT', rowVersion: old.row_version }, 409, origin, env);
     if (!b.data || typeof b.data !== 'object' || Array.isArray(b.data) || (b.lifecycleStatus!==undefined&&!['active','inactive','archived'].includes(b.lifecycleStatus))) return json({ error: 'INVALID_STUDENT' }, 400, origin, env);
-    const previous = await decryptJson(old.private_data_ciphertext, old.private_data_iv, id, env), merged = { ...previous, ...b.data };
-    const enc = await encryptJson(merged, id, env), now = nowIso(), before = await recordHash({data:previous,lifecycleStatus:old.lifecycle_status}), after = await recordHash({data:merged,lifecycleStatus:b.lifecycleStatus||old.lifecycle_status}), requestId = uuid();
+    const previous = await decryptJson(old.private_data_ciphertext, old.private_data_iv, id, env, old.encryption_version), merged = { ...previous, ...b.data };
+    const enc = await encryptJson(merged, id, env), now = nowIso(), before = await recordHash({data:previous,lifecycleStatus:old.lifecycle_status},env), after = await recordHash({data:merged,lifecycleStatus:b.lifecycleStatus||old.lifecycle_status},env), requestId = uuid();
     const upd = env.DB.prepare(`UPDATE students SET private_data_ciphertext=?1,private_data_iv=?2,encryption_version=?3,lifecycle_status=?4,updated_at=?5,row_version=row_version+1
       WHERE id=?6 AND row_version=?7`).bind(enc.ciphertext, enc.iv, enc.version, b.lifecycleStatus||old.lifecycle_status, now, id, b.rowVersion);
     const a = auditStmt(actor, 'student', id, 'updated', requestId, before, after);
@@ -443,7 +556,7 @@ async function route(req, env) {
   if (studentMatch && req.method === 'GET') {
     const id = studentMatch[1], r = await env.DB.prepare('SELECT * FROM students WHERE id=?1').bind(id).first();
     if (!r) return json({ error: 'NOT_FOUND' }, 404, origin, env);
-    return json({ id, status: r.lifecycle_status, rowVersion: r.row_version, ...await decryptJson(r.private_data_ciphertext, r.private_data_iv, id, env) }, 200, origin, env);
+    return json({ id, status: r.lifecycle_status, rowVersion: r.row_version, ...await decryptJson(r.private_data_ciphertext, r.private_data_iv, id, env, r.encryption_version) }, 200, origin, env);
   }
 
   if(path==='/api/receipts'&&req.method==='POST'){
@@ -461,8 +574,8 @@ async function route(req, env) {
     const balance=await env.DB.prepare(`SELECT c.amount_cents-COALESCE((SELECT SUM(a.amount_cents) FROM payment_allocations a WHERE a.charge_id=c.id),0)+COALESCE((SELECT SUM(ar.amount_cents) FROM payment_allocation_reversals ar JOIN payment_allocations a ON a.id=ar.allocation_id WHERE a.charge_id=c.id),0) AS remaining FROM monthly_charges c WHERE c.id=?1`).bind(chargeId).first();
     if(!balance||Number(balance.remaining)<b.amountCents)return json({error:'CHARGE_ALLOCATION_EXCEEDS_REMAINING'},409,origin,env);
     const id=uuid(),allocationId=uuid(),now=nowIso(),requestId=uuid();
-    const paymentAudit=auditStmt(actor,'payment',id,'received',requestId,null,await recordHash({studentId,amountCents:b.amountCents,receivedAt:b.receivedAt,method:b.method}));
-    const allocationAudit=auditStmt(actor,'payment_allocation',allocationId,'created',uuid(),null,await recordHash({paymentId:id,chargeId,amountCents:b.amountCents}));
+    const paymentAudit=auditStmt(actor,'payment',id,'received',requestId,null,await recordHash({studentId,amountCents:b.amountCents,receivedAt:b.receivedAt,method:b.method},env));
+    const allocationAudit=auditStmt(actor,'payment_allocation',allocationId,'created',uuid(),null,await recordHash({paymentId:id,chargeId,amountCents:b.amountCents},env));
     const statements=[
       env.DB.prepare(`INSERT INTO payments(id,student_id,membership_id,amount_cents,currency,received_at,method,status,idempotency_key,recorded_by,created_at,updated_at) VALUES(?1,?2,(SELECT membership_id FROM monthly_charges WHERE id=?3),?4,'BRL',?5,?6,'received',?7,?8,?9,?9)`).bind(id,studentId,chargeId,b.amountCents,b.receivedAt,b.method,key,actor.admin_id,now),
       env.DB.prepare('INSERT INTO payment_allocations(id,payment_id,charge_id,amount_cents,idempotency_key,created_at) VALUES(?1,?2,?3,?4,?5,?6)').bind(allocationId,id,chargeId,b.amountCents,`${key}:allocation`,now),
@@ -475,6 +588,8 @@ async function route(req, env) {
     try{await env.DB.batch(statements)}catch(error){
       const winner=await env.DB.prepare('SELECT id,student_id,amount_cents,received_at,method FROM payments WHERE idempotency_key=?1').bind(key).first();
       if(winner){const allocation=await env.DB.prepare('SELECT id,charge_id,amount_cents FROM payment_allocations WHERE payment_id=?1').bind(winner.id).first();if(winner.student_id===studentId&&Number(winner.amount_cents)===b.amountCents&&winner.received_at===b.receivedAt&&winner.method===b.method&&allocation?.charge_id===chargeId&&Number(allocation.amount_cents)===b.amountCents)return json({id:winner.id,allocationId:allocation.id,studentId,chargeId,amountCents:b.amountCents,duplicate:true},200,origin,env);}
+      const afterFailure=await env.DB.prepare(`SELECT c.amount_cents-COALESCE((SELECT SUM(a.amount_cents) FROM payment_allocations a WHERE a.charge_id=c.id),0)+COALESCE((SELECT SUM(ar.amount_cents) FROM payment_allocation_reversals ar JOIN payment_allocations a ON a.id=ar.allocation_id WHERE a.charge_id=c.id),0) AS remaining FROM monthly_charges c WHERE c.id=?1`).bind(chargeId).first();
+      if(!afterFailure||Number(afterFailure.remaining)<b.amountCents)return json({error:'CHARGE_ALLOCATION_EXCEEDS_REMAINING'},409,origin,env);
       throw error;
     }
     return json({id,allocationId,studentId,chargeId,amountCents:b.amountCents,duplicate:false},201,origin,env);
@@ -494,7 +609,7 @@ async function route(req, env) {
     const p = env.DB.prepare(`INSERT INTO payments(id,student_id,membership_id,amount_cents,currency,received_at,method,status,idempotency_key,external_reference,notes_ciphertext,recorded_by,created_at,updated_at)
       VALUES(?1,?2,NULL,?3,'BRL',?4,?5,'received',?6,?7,?8,?9,?10,?10) ON CONFLICT(idempotency_key) DO NOTHING`)
       .bind(id, b.studentId, b.amountCents, b.receivedAt, b.method, key, b.externalReference || null, notes ? JSON.stringify(notes) : null, actor.admin_id, now);
-    const a = auditStmt(actor, 'payment', id, 'received', requestId, null, await recordHash({ id, studentId: b.studentId, amountCents: b.amountCents, receivedAt: b.receivedAt, method: b.method }));
+    const a = auditStmt(actor, 'payment', id, 'received', requestId, null, await recordHash({ id, studentId: b.studentId, amountCents: b.amountCents, receivedAt: b.receivedAt, method: b.method },env));
     const auditNewPayment = env.DB.prepare(`INSERT INTO audit_log(id,admin_id,entity_type,entity_id,action,occurred_at,request_id,before_digest,after_digest)
       SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9 WHERE EXISTS(SELECT 1 FROM payments WHERE id=?10)`)
       .bind(...a.args, id);
@@ -528,8 +643,8 @@ async function route(req, env) {
     if(Number(paymentTotals.allocated)-Number(paymentTotals.reversed)+b.amountCents>Number(payment.amount_cents)-Number(paymentTotals.payment_reversed)) return json({error:'PAYMENT_ALLOCATION_EXCEEDS_REMAINING'},409,origin,env);
     if(Number(chargeTotals.allocated)-Number(chargeTotals.reversed)+b.amountCents>Number(charge.amount_cents)) return json({error:'CHARGE_ALLOCATION_EXCEEDS_REMAINING'},409,origin,env);
     const id = uuid(), now = nowIso(), requestId = uuid();
-    const a = auditStmt(actor, 'payment_allocation', id, 'created', requestId, null, await recordHash({ paymentId, chargeId, amountCents: b.amountCents }));
-    await env.DB.batch([
+    const a = auditStmt(actor, 'payment_allocation', id, 'created', requestId, null, await recordHash({ paymentId, chargeId, amountCents: b.amountCents },env));
+    try{await env.DB.batch([
       env.DB.prepare('INSERT INTO payment_allocations(id,payment_id,charge_id,amount_cents,idempotency_key,created_at) VALUES(?1,?2,?3,?4,?5,?6)')
         .bind(id,paymentId,chargeId,b.amountCents,idem,now),
       env.DB.prepare(`UPDATE monthly_charges SET status=CASE
@@ -538,8 +653,8 @@ async function route(req, env) {
         WHEN (SELECT COALESCE(SUM(pa.amount_cents),0) FROM payment_allocations pa WHERE pa.charge_id=?1)
            - (SELECT COALESCE(SUM(ar.amount_cents),0) FROM payment_allocation_reversals ar JOIN payment_allocations pa ON pa.id=ar.allocation_id WHERE pa.charge_id=?1)>0 THEN 'partial' ELSE 'open' END, updated_at=?2 WHERE id=?1`).bind(chargeId,now),
       env.DB.prepare(a.sql).bind(...a.args)
-    ]);
-    return json({ id, paymentId, chargeId, amountCents: b.amountCents }, 201, origin, env);
+    ]);}catch(error){const winner=await env.DB.prepare('SELECT id,payment_id,charge_id,amount_cents FROM payment_allocations WHERE idempotency_key=?1').bind(idem).first();if(winner&&winner.payment_id===paymentId&&winner.charge_id===chargeId&&Number(winner.amount_cents)===b.amountCents)return json({id:winner.id,paymentId,chargeId,amountCents:b.amountCents,duplicate:true},200,origin,env);return json({error:'ALLOCATION_CONFLICT'},409,origin,env);}
+    return json({ id, paymentId, chargeId, amountCents: b.amountCents, duplicate:false }, 201, origin, env);
   }
 
   const reversalMatch = path.match(/^\/api\/payments\/([0-9a-f-]{36})\/reversals$/i);
@@ -553,7 +668,7 @@ async function route(req, env) {
     const reversedAt=b.reversedAt||nowIso();
     if(typeof reversedAt!=='string'||!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/.test(reversedAt)||Number.isNaN(Date.parse(reversedAt))) return json({error:'INVALID_REVERSAL_DATE'},400,origin,env);
     const canonicalAllocations=allocationItems.map(x=>({allocationId:x.allocationId,amountCents:x.amountCents})).sort((a,b)=>a.allocationId.localeCompare(b.allocationId));
-    const requestDigest=await recordHash({paymentId,amountCents:b.amountCents,reversedAt,reason:b.reason.trim(),allocations:canonicalAllocations});
+    const requestDigest=await recordHash({paymentId,amountCents:b.amountCents,reversedAt,reason:b.reason.trim(),allocations:canonicalAllocations},env);
     const prior = await env.DB.prepare('SELECT id,payment_id,amount_cents,reversed_at,request_digest FROM payment_reversals WHERE idempotency_key=?1').bind(key).first();
     if (prior) {
       if(prior.payment_id!==paymentId||Number(prior.amount_cents)!==b.amountCents||prior.request_digest!==requestDigest) return json({error:'IDEMPOTENCY_KEY_REUSED'},409,origin,env);
@@ -561,6 +676,11 @@ async function route(req, env) {
     }
     const allocatedReversal=canonicalAllocations.reduce((sum,x)=>sum+x.amountCents,0);
     if(allocatedReversal>b.amountCents) return json({error:'REVERSAL_ALLOCATION_EXCEEDS_AMOUNT'},400,origin,env);
+    const existingTotals=await env.DB.prepare(`SELECT COALESCE((SELECT SUM(amount_cents) FROM payment_reversals WHERE payment_id=?1),0) AS payment_reversed,
+      COALESCE((SELECT SUM(amount_cents) FROM payment_allocations WHERE payment_id=?1),0) AS allocated,
+      COALESCE((SELECT SUM(ar.amount_cents) FROM payment_allocation_reversals ar JOIN payment_allocations a ON a.id=ar.allocation_id WHERE a.payment_id=?1),0) AS allocation_reversed`).bind(paymentId).first();
+    const unallocatedAvailable=Number(payment.amount_cents)-Number(existingTotals.payment_reversed)-(Number(existingTotals.allocated)-Number(existingTotals.allocation_reversed));
+    if(allocatedReversal<Math.max(0,b.amountCents-unallocatedAvailable))return json({error:'REVERSAL_ALLOCATION_REQUIRED'},409,origin,env);
     const sum = await env.DB.prepare('SELECT COALESCE(SUM(amount_cents),0) AS total FROM payment_reversals WHERE payment_id=?1').bind(paymentId).first();
     if (Number(sum.total) + b.amountCents > Number(payment.amount_cents)) return json({ error: 'REVERSAL_EXCEEDS_NET_PAYMENT' }, 409, origin, env);
     const checked=[];
@@ -577,7 +697,7 @@ async function route(req, env) {
       VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT(idempotency_key) DO NOTHING`).bind(id,paymentId,b.amountCents,reversedAt,JSON.stringify(reason),requestDigest,key,actor.admin_id,now)];
     for(const item of checked) statements.push(env.DB.prepare(`INSERT INTO payment_allocation_reversals(id,reversal_id,allocation_id,amount_cents,idempotency_key,created_at)
       VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(idempotency_key) DO NOTHING`).bind(uuid(),id,item.allocationId,item.amountCents,`${key}:${item.allocationId}`,now));
-    const a = auditStmt(actor, 'payment', paymentId, 'reversed', requestId, null, await recordHash({ reversalId: id, amountCents: b.amountCents, reversedAt, allocations:canonicalAllocations }));
+    const a = auditStmt(actor, 'payment', paymentId, 'reversed', requestId, null, await recordHash({ reversalId: id, amountCents: b.amountCents, reversedAt, allocations:canonicalAllocations },env));
     statements.push(env.DB.prepare(`INSERT INTO audit_log(id,admin_id,entity_type,entity_id,action,occurred_at,request_id,before_digest,after_digest)
       SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9 WHERE EXISTS(SELECT 1 FROM payment_reversals WHERE id=?10)`).bind(...a.args,id));
     for(const chargeId of [...new Set(checked.map(x=>x.chargeId))]) statements.push(env.DB.prepare(`UPDATE monthly_charges SET status=CASE

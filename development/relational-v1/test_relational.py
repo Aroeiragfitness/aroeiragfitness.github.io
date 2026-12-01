@@ -25,9 +25,13 @@ class RelationalSchemaTests(unittest.TestCase):
   self.db.execute("INSERT INTO payments(id,student_id,membership_id,amount_cents,received_at,method,idempotency_key,recorded_by,created_at,updated_at) VALUES(?,?,NULL,?,'2026-12-01T12:00:00Z','pix',?,'admin-1','2026','2026')",(id,student,amount,key))
  def test_schema_and_foreign_keys(self):
   tables={r[0] for r in self.db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-  expected={'students','plans','memberships','monthly_charges','payments','payment_allocations','payment_reversals','payment_allocation_reversals','auth_challenges','auth_rate_limits','physical_assessments','admins','admin_sessions','settings','audit_log','legacy_records','migration_runs','migration_findings'}
+  expected={'students','plans','memberships','monthly_charges','payments','payment_allocations','payment_reversals','payment_allocation_reversals','auth_challenges','auth_rate_limits','physical_assessments','admins','admin_sessions','settings','audit_log','legacy_records','migration_runs','migration_findings','migration_verification'}
   self.assertTrue(expected <= tables)
   with self.assertRaises(sqlite3.IntegrityError): self.db.execute("INSERT INTO memberships(id,student_id,plan_name_snapshot,price_cents_snapshot,billing_period_snapshot,status,created_at,updated_at) VALUES('bad','missing','bad',1,'month','active','x','x')")
+ def test_migration_commit_requires_all_manifest_checks(self):
+  self.db.execute("INSERT INTO migration_runs(id,source_format,source_digest,status,started_at,report_json) VALUES(?,? ,?,'staged','2026','{}')",('run-incomplete','test','d'*64))
+  with self.assertRaises(sqlite3.IntegrityError): self.db.execute("UPDATE migration_runs SET status='committed',report_json='{}' WHERE id='run-incomplete'")
+  self.assertEqual(self.db.execute("SELECT status FROM migration_runs WHERE id='run-incomplete'").fetchone()[0],'staged')
  def test_amounts_are_integer_cents(self):
   self.assertEqual(parse_money_cents('R$ 1.234,56'),123456); self.assertEqual(parse_money_cents(69.9),6990)
   self.assertIsNone(parse_money_cents('69,999')); self.assertIsNone(parse_money_cents(-3)); self.assertIsNone(parse_money_cents(69.999))
@@ -36,6 +40,8 @@ class RelationalSchemaTests(unittest.TestCase):
   self.payment()
   with self.assertRaises(sqlite3.IntegrityError): self.payment(id='pay-2')
   with self.assertRaises(sqlite3.IntegrityError): self.db.execute("DELETE FROM payments WHERE id='pay-1'")
+  self.db.execute("UPDATE payments SET notes_ciphertext='rotated-ciphertext' WHERE id='pay-1'")
+  with self.assertRaises(sqlite3.IntegrityError): self.db.execute("UPDATE payments SET amount_cents=1 WHERE id='pay-1'")
  def test_charge_month_unique_and_due_edit_does_not_create_payment(self):
   self.db.execute("UPDATE memberships SET next_due_on='2027-01-10' WHERE id='member-1'")
   self.assertEqual(self.db.execute('SELECT COUNT(*) FROM payments').fetchone()[0],0)
@@ -51,6 +57,7 @@ class RelationalSchemaTests(unittest.TestCase):
   self.payment(); self.db.execute("INSERT INTO payment_reversals(id,payment_id,amount_cents,reversed_at,reason_ciphertext,request_digest,idempotency_key,recorded_by,created_at) VALUES('rev-1','pay-1',2000,'2026-12-02','cipher','digest','reversal-idem-0001','admin-1','2026')")
   with self.assertRaises(sqlite3.IntegrityError): self.db.execute("INSERT INTO payment_reversals(id,payment_id,amount_cents,reversed_at,reason_ciphertext,request_digest,idempotency_key,recorded_by,created_at) VALUES('rev-2','pay-1',5000,'2026-12-02','cipher','digest','reversal-idem-0002','admin-1','2026')")
   with self.assertRaises(sqlite3.IntegrityError): self.db.execute("UPDATE payment_reversals SET amount_cents=1 WHERE id='rev-1'")
+  self.db.execute("UPDATE payment_reversals SET reason_ciphertext='rotated-ciphertext' WHERE id='rev-1'")
   status=self.db.execute("SELECT net_received_cents,calculated_status FROM v_payment_net_received WHERE id='pay-1'").fetchone()
   self.assertEqual(tuple(status),(4990,'partially_refunded'))
   self.db.execute("INSERT INTO payment_reversals(id,payment_id,amount_cents,reversed_at,reason_ciphertext,request_digest,idempotency_key,recorded_by,created_at) VALUES('rev-2','pay-1',4990,'2026-12-03','cipher','digest2','reversal-idem-0002','admin-1','2026')")

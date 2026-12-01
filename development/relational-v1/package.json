@@ -3,9 +3,15 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "check:worker": "node --check worker.js && node --check auth-client.js && node --check test_api.mjs",
+    "check:worker": "node --check worker.js && node --check auth-client.js && node --check d1_importer.js && node --check runtime-tests.js && node --check test_api.mjs",
     "test:python": "python3 -m unittest -v test_relational.py",
     "test:api": "node test_api.mjs",
-    "dev": "npx --yes wrangler@4.170.0 dev --local"
+    "test:runtime": "node runtime-tests.js",
+    "test:wrangler": "wrangler d1 execute aroeira-gfitness-relational-local --local --file=./schema.sql --json",
+    "dev": "wrangler dev --local"
+  },
+  "devDependencies": {
+    "miniflare": "4.20260730.0",
+    "wrangler": "4.170.0"
   }
 }
