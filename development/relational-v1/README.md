@@ -12,6 +12,14 @@
 - O acesso de Cloudflare disponível mostra duas bases D1, sem subscriptions pagas retornadas; o endpoint de billing falhou e a permissão Analytics não está disponível. **O plano Free e o faturamento não foram comprovados; não declarar custo zero como confirmado.**
 - Última consulta somente de metadados ao cofre produtivo: revisão 64, `updated_at` 2026-12-01 16:40:00 UTC, registro de 48.980 bytes; a consulta final registrou `changed_db=false` e zero linhas escritas. Isso não detecta alterações locais em aparelhos desconectados; nenhum dado pessoal foi baixado.
 
+## Interface administrativa (Bloco 2 em andamento)
+
+A nova aplicação fica em `admin/` e não altera o `index.html`, CSS, JavaScript ou código do portal do aluno que já está publicado. Usa `admin.css`/`visual.css` para identidade preta/dourada, layout desktop responsivo, cards mobile, navegação compacta e movimento reduzido; todo o acesso de dados vai à API relacional pelo token de sessão. As telas implementadas incluem Visão geral, Alunos (busca/filtros cadastral/financeiro/plano/ordenação), perfil em Resumo/Pagamentos/Avaliação física, Financeiro (cobranças, pagamentos alocados/avulsos e estornos), Planos, Administradores/Sessões, Migração/Reconciliação, Configurações e Backup/Recuperação.
+
+A configuração `admin/config.js` começa sem endpoint. A UI bloqueia explicitamente a URL do Worker legado de produção; somente uma URL de Worker isolado `workers.dev` ou localhost é aceita. Nenhuma escrita/ação é roteada à produção. A interface de backup reconhece que exportação/restauração independente ainda não existe: não há botões que simulem isso. O portal do aluno e sua URL não foram alterados. Antes de liberar acesso de homologação, ainda falta provisionar/autorizar um endpoint remoto isolado e fazer validação visual e autenticada em desktop/celular contra esse endpoint.
+
+Arquivos de interface/teste: `admin/index.html`, `admin/admin.js`, `admin/admin.css`, `admin/visual.css`, `admin/config.js` e `test_admin_ui.mjs`.
+
 ## Arquivos
 
 - `schema.sql` — esquema relacional, FKs, índices, unicidade, imutabilidade financeira/auditoria e views financeiras. Snapshots de matrícula incluem nome, preço, período e quantidade; planos guardam vigência sem reprecificar vínculos existentes.
@@ -42,9 +50,9 @@ Financeiro usa centavos inteiros, registros de pagamento append-only, idempotenc
 ## Validação local concluída
 
 - Python + SQLite local, sem dados reais: `python3 -m unittest -v` — **14 testes aprovados** para FKs, centavos, unicidade, imutabilidade, concorrência financeira, zero geração de dívida na migração, preservação de campos sem correspondência/metadados, findings para situação cadastral ambígua, importação sintética transacional e idempotente, cifragem/restauração e round-trip de backup.
-- **18 cenários de integração da API** executam o Worker diretamente num harness local com SQLite transacional: bootstrap/login challenge, import D1 cifrado + replay/rejeição bloqueante, leitura privada bloqueada, CRUD cifrado e filtros, concorrência otimista, avaliações, rotação multi-chave, snapshot de plano, cobrança/recebimento e painel, concorrência/idempotência e estornos alocados, controle de administradores/redefinição/revogação, expiração de sessão e rate limit.
-- **CI da revisão `8a82ad33…` passou**, run [46706952855](https://github.com/liderancaindigofabio-lab/aroeiragfitness/actions/runs/46706952855): 14 testes Python, 18 cenários API no adapter SQLite, execução de schema no D1 local via Wrangler e teste Miniflare com binding D1. Miniflare cobriu auth, allowlist de origin, estudantes, plano/matrícula/cobrança, recebimento, resumo e import D1 transacional/idempotente.
-- A rotação de chaves e operações de administradores foram validadas nos 18 cenários da API via harness SQLite, não em Miniflare. Nenhum teste usou produção, credenciais reais ou deploy.
+- **19 cenários de integração da API** executam o Worker diretamente num harness local com SQLite transacional: bootstrap/login challenge, import D1 cifrado + replay/rejeição bloqueante, leitura privada bloqueada, CRUD cifrado e filtros, concorrência otimista, avaliações, rotação multi-chave, snapshot de plano, cobrança/recebimento e painel, concorrência/idempotência e estornos alocados, controle de administradores/redefinição/revogação, expiração de sessão e rate limit.
+- **CI do Bloco 1** no run [46707342154](https://github.com/liderancaindigofabio-lab/aroeiragfitness/actions/runs/46707342154) passou antes da nova UI: 14 testes Python, 18 cenários da API, schema Wrangler/D1 local e Miniflare. O resultado não valida a interface e não inclui as mudanças atuais do Bloco 2; aguardar o próximo CI desta branch.
+- No Bloco 2, a suíte API local agora tem 19 cenários e foi executada após adicionar configurações, pagamentos/estornos e a nova interface. Rotação e ciclo de admins continuam validados no harness SQLite, não no Miniflare. Nenhum teste usou produção, credenciais reais ou deploy.
 - O teste de runtime usa D1 local efêmero com fixtures sintéticas; não é homologação na conta real nem valida quotas/cobrança da Cloudflare.
 
 Não foi executado D1 remoto, benchmark real, teste biométrico/financeiro real, navegador final nem deploy.

@@ -441,10 +441,10 @@ async function route(req, env) {
     return json({ id, ...record, active: true,rowVersion:1 }, 201, origin, env);
   }
   if (path === '/api/memberships' && req.method === 'GET') {
-    const studentId=String(url.searchParams.get('studentId')||'');
+    const studentId=String(url.searchParams.get('studentId')||''),limit=Math.max(1,Math.min(100,Number(url.searchParams.get('limit'))||100)),offset=Math.max(0,Number(url.searchParams.get('offset'))||0);
     const {results}=await env.DB.prepare(`SELECT id,student_id,plan_id,plan_name_snapshot,price_cents_snapshot,billing_period_snapshot,period_count_snapshot,starts_on,ends_on,next_due_on,status,legacy_id,created_at,updated_at,row_version
-      FROM memberships WHERE (?1='' OR student_id=?1) ORDER BY created_at DESC LIMIT 100`).bind(studentId).all();
-    return json({items:results},200,origin,env);
+      FROM memberships WHERE (?1='' OR student_id=?1) ORDER BY created_at DESC LIMIT ?2 OFFSET ?3`).bind(studentId,limit,offset).all();
+    return json({items:results,limit,offset},200,origin,env);
   }
   if (path === '/api/memberships' && req.method === 'POST') {
     const b = await bodyJson(req), id = uuid(), now = nowIso(), requestId = uuid();
@@ -502,8 +502,8 @@ async function route(req, env) {
   if (path === '/api/charges' && req.method === 'GET') {
     const studentId=String(url.searchParams.get('studentId')||''),limit=Math.max(1,Math.min(100,Number(url.searchParams.get('limit'))||50)),offset=Math.max(0,Number(url.searchParams.get('offset'))||0);
     if(studentId&&!/^[0-9a-f-]{36}$/i.test(studentId))return json({error:'INVALID_STUDENT_ID'},400,origin,env);
-    const {results}=await env.DB.prepare(`SELECT c.id,c.membership_id,c.period_key,c.due_on,c.amount_cents,c.status,c.created_at,c.updated_at,m.student_id
-      FROM monthly_charges c JOIN memberships m ON m.id=c.membership_id WHERE (?1='' OR m.student_id=?1) ORDER BY c.due_on DESC LIMIT ?2 OFFSET ?3`).bind(studentId,limit,offset).all();
+    const {results}=await env.DB.prepare(`SELECT c.id,c.membership_id,c.period_key,c.due_on,c.amount_cents,c.status,c.created_at,c.updated_at,m.student_id,v.allocated_cents,v.balance_cents,v.calculated_status
+      FROM monthly_charges c JOIN memberships m ON m.id=c.membership_id JOIN v_monthly_charge_balance v ON v.id=c.id WHERE (?1='' OR m.student_id=?1) ORDER BY c.due_on DESC LIMIT ?2 OFFSET ?3`).bind(studentId,limit,offset).all();
     return json({items:results,limit,offset},200,origin,env);
   }
   if (path === '/api/charges' && req.method === 'POST') {
@@ -638,6 +638,14 @@ async function route(req, env) {
     return json({ id: saved.id, duplicate, amountCents: saved.amount_cents, receivedAt: saved.received_at }, duplicate ? 200 : 201, origin, env);
   }
   const allocationMatch = path.match(/^\/api\/payments\/([0-9a-f-]{36})\/allocations$/i);
+  if(allocationMatch&&req.method==='GET'){
+    const paymentId=allocationMatch[1],payment=await env.DB.prepare('SELECT id FROM payments WHERE id=?1').bind(paymentId).first();if(!payment)return json({error:'NOT_FOUND'},404,origin,env);
+    const {results}=await env.DB.prepare(`SELECT a.id,a.charge_id,a.amount_cents,a.created_at,COALESCE((SELECT SUM(ar.amount_cents) FROM payment_allocation_reversals ar WHERE ar.allocation_id=a.id),0) AS reversed_cents
+      FROM payment_allocations a WHERE a.payment_id=?1 ORDER BY a.created_at`).bind(paymentId).all();
+    const {results:reversals}=await env.DB.prepare('SELECT id,amount_cents,reversed_at,created_at,reason_ciphertext FROM payment_reversals WHERE payment_id=?1 ORDER BY created_at DESC').bind(paymentId).all();
+    const reversalItems=[];for(const r of reversals){let reason='';if(r.reason_ciphertext){const box=JSON.parse(r.reason_ciphertext);reason=(await decryptJson(box.ciphertext,box.iv,r.id,env,box.version)).reason||'';}reversalItems.push({id:r.id,amountCents:Number(r.amount_cents),reversedAt:r.reversed_at,createdAt:r.created_at,reason});}
+    return json({items:results.map(x=>({...x,amountCents:Number(x.amount_cents),reversedCents:Number(x.reversed_cents),remainingCents:Number(x.amount_cents)-Number(x.reversed_cents)})),reversals:reversalItems},200,origin,env);
+  }
   if (allocationMatch && req.method === 'POST') {
     const paymentId = allocationMatch[1], b = await bodyJson(req), chargeId = String(b.chargeId || ''), idem = String(req.headers.get('Idempotency-Key') || b.idempotencyKey || '');
     if (!/^[0-9a-f-]{36}$/i.test(chargeId) || !Number.isSafeInteger(b.amountCents) || b.amountCents <= 0 || !/^[A-Za-z0-9._:-]{16,160}$/.test(idem)) return json({ error: 'INVALID_ALLOCATION' }, 400, origin, env);
@@ -728,14 +736,15 @@ async function route(req, env) {
   if (path === '/api/payments' && req.method === 'GET') {
     const limit = Math.max(1, Math.min(100, Number(url.searchParams.get('limit')) || 50)), offset = Math.max(0, Number(url.searchParams.get('offset')) || 0),studentId=String(url.searchParams.get('studentId')||'');
     if(studentId&&!/^[0-9a-f-]{36}$/i.test(studentId))return json({error:'INVALID_STUDENT_ID'},400,origin,env);
-    const { results } = await env.DB.prepare(`SELECT p.id,p.student_id,p.amount_cents,p.received_at,p.method,p.external_reference,
+    const { results } = await env.DB.prepare(`SELECT p.id,p.student_id,p.amount_cents,p.received_at,p.method,p.external_reference,p.notes_ciphertext,
       COALESCE((SELECT SUM(r.amount_cents) FROM payment_reversals r WHERE r.payment_id=p.id),0) AS reversed_cents,
       p.amount_cents-COALESCE((SELECT SUM(r.amount_cents) FROM payment_reversals r WHERE r.payment_id=p.id),0) AS net_received_cents,
       CASE WHEN p.amount_cents-COALESCE((SELECT SUM(r.amount_cents) FROM payment_reversals r WHERE r.payment_id=p.id),0)=0 THEN 'refunded'
            WHEN COALESCE((SELECT SUM(r.amount_cents) FROM payment_reversals r WHERE r.payment_id=p.id),0)>0 THEN 'partially_refunded'
            ELSE 'received' END AS status
       FROM payments p WHERE (?1='' OR p.student_id=?1) ORDER BY p.received_at DESC LIMIT ?2 OFFSET ?3`).bind(studentId,limit,offset).all();
-    return json({ items: results, limit, offset }, 200, origin, env);
+    const items=[];for(const p of results){let notes='';if(p.notes_ciphertext){const box=JSON.parse(p.notes_ciphertext);notes=(await decryptJson(box.ciphertext,box.iv,p.id,env,box.version)).notes||'';}items.push({...p,notes});}
+    return json({ items, limit, offset }, 200, origin, env);
   }
 
   return json({ error: 'NOT_FOUND' }, 404, origin, env);

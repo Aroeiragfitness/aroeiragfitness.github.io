@@ -114,22 +114,22 @@ const chargeAfter=await DB.prepare('SELECT amount_cents FROM monthly_charges WHE
 const filteredCharges=await json(await call(`/api/charges?studentId=${created.id}`,{token:auth.token}));assert.equal(filteredCharges.items.length,1);assert.equal(filteredCharges.items[0].id,charge.id);
 report.tests.push('plan snapshot, idempotent charge, due-date edit creates no payment; charges filter by student');
 const idem='payment-e2e-key-000001';
-const payBody={studentId:created.id,amountCents:6990,receivedAt:'2026-12-01T16:00:00.000Z',method:'pix'};
+const payBody={studentId:created.id,amountCents:6990,receivedAt:'2026-12-01T16:00:00.000Z',method:'pix',notes:'synthetic receipt memo'};
 const payment=await json(await call('/api/payments',{method:'POST',token:auth.token,headers:{'Idempotency-Key':idem},body:payBody}));
 const repeated=await json(await call('/api/payments',{method:'POST',token:auth.token,headers:{'Idempotency-Key':idem},body:payBody}));
 assert.ok(payment.id);assert.equal(repeated.duplicate,true);assert.equal(repeated.id,payment.id);
 assert.equal((await DB.prepare('SELECT COUNT(*) AS n FROM payments').first()).n,2);
-const filteredPayments=await json(await call(`/api/payments?studentId=${created.id}`,{token:auth.token}));assert.equal(filteredPayments.items.length,1);assert.equal(filteredPayments.items[0].id,payment.id);
+const filteredPayments=await json(await call(`/api/payments?studentId=${created.id}`,{token:auth.token}));assert.equal(filteredPayments.items.length,1);assert.equal(filteredPayments.items[0].id,payment.id);assert.equal(filteredPayments.items[0].notes,'synthetic receipt memo');
 const paymentWithChangedBody=await call('/api/payments',{method:'POST',token:auth.token,headers:{'Idempotency-Key':idem},body:{...payBody,amountCents:8000}});
 assert.equal(paymentWithChangedBody.status,409);report.tests.push('payment idempotency, duplicate prevention and key-reuse conflict');
 const dashboard=await json(await call('/api/dashboard/summary?asOf=2026-12-01',{token:auth.token}));assert.equal(dashboard.received.monthCents,6990);assert.equal(dashboard.overdue.count,0);assert.equal(dashboard.outstanding.open.balanceCents,6990);assert.match(dashboard.note,/No charge is inferred/);assert.equal((await call('/api/dashboard/summary?asOf=bad',{token:auth.token})).status,400);report.tests.push('dashboard distinguishes explicitly recorded charges from overdue and reports net receipts');
 const allocation=await json(await call(`/api/payments/${payment.id}/allocations`,{method:'POST',token:auth.token,headers:{'Idempotency-Key':'allocation-e2e-key-00001'},body:{chargeId:charge.id,amountCents:6990}}));
-assert.ok(allocation.id);assert.equal((await DB.prepare('SELECT calculated_status FROM v_monthly_charge_balance WHERE id=?1').bind(charge.id).first()).calculated_status,'paid');
+assert.ok(allocation.id);assert.equal((await DB.prepare('SELECT calculated_status FROM v_monthly_charge_balance WHERE id=?1').bind(charge.id).first()).calculated_status,'paid');const allocationList=await json(await call(`/api/payments/${payment.id}/allocations`,{token:auth.token}));assert.equal(allocationList.items[0].id,allocation.id);assert.equal(allocationList.items[0].remainingCents,6990);
 const unallocatedReversal=await call(`/api/payments/${payment.id}/reversals`,{method:'POST',token:auth.token,headers:{'Idempotency-Key':'reversal-unallocated-e2e-01'},body:{amountCents:2000,reason:'synthetic missing allocation'}});assert.equal(unallocatedReversal.status,409);
 const reverse=await json(await call(`/api/payments/${payment.id}/reversals`,{method:'POST',token:auth.token,headers:{'Idempotency-Key':'reversal-e2e-key-000001'},body:{amountCents:2000,reason:'synthetic test',allocations:[{allocationId:allocation.id,amountCents:2000}]}}));
 assert.ok(reverse.id);
 const chargeBalance=await DB.prepare('SELECT allocated_cents,balance_cents,calculated_status FROM v_monthly_charge_balance WHERE id=?1').bind(charge.id).first();
-assert.equal(chargeBalance.allocated_cents,4990);assert.equal(chargeBalance.balance_cents,2000);assert.equal(chargeBalance.calculated_status,'partial');
+assert.equal(chargeBalance.allocated_cents,4990);assert.equal(chargeBalance.balance_cents,2000);assert.equal(chargeBalance.calculated_status,'partial');const reversalDetails=await json(await call(`/api/payments/${payment.id}/allocations`,{token:auth.token}));assert.equal(reversalDetails.reversals[0].reason,'synthetic test');
 const receiptBody={studentId:created.id,chargeId:charge.id,amountCents:2000,receivedAt:'2026-12-02T16:00:00.000Z',method:'pix'};
 const receipt=await json(await call('/api/receipts',{method:'POST',token:auth.token,headers:{'Idempotency-Key':'receipt-replacement-e2e-01'},body:receiptBody}));
 const receiptRepeat=await json(await call('/api/receipts',{method:'POST',token:auth.token,headers:{'Idempotency-Key':'receipt-replacement-e2e-01'},body:receiptBody}));
@@ -150,7 +150,8 @@ assert.deepEqual(raceRequests.map(x=>x.status).sort(),[201,409]);assert.equal((a
 const managerSalt=randomBytes(16),managerPassword='synthetic-manager-password-for-test',managerVerifier=await derivePasswordVerifier(managerPassword,managerSalt);
 const manager=await json(await call('/api/admins',{method:'POST',token:auth.token,body:{username:'manager-test',role:'manager',salt:Buffer.from(managerSalt).toString('base64'),passwordVerifier:Buffer.from(managerVerifier).toString('base64'),iterations:600000}}));assert.equal(manager.role,'manager');assert.equal(manager.active,true);
 let managerAuth;globalThis.fetch=async(url,opts={})=>{const req=new Request(String(url),opts);const h=new Headers(req.headers);h.set('Origin',env.ALLOWED_ORIGIN);return worker.fetch(new Request(req,{headers:h}),env)};try{managerAuth=await loginWithChallenge(base,'manager-test',managerPassword)}finally{globalThis.fetch=originalFetch}
-assert.equal((await call('/api/admins',{token:managerAuth.token})).status,403);
+assert.equal((await call('/api/admins',{token:managerAuth.token})).status,403);assert.equal((await call('/api/settings',{token:managerAuth.token})).status,403);
+const settingSaved=await json(await call('/api/settings',{method:'PUT',token:auth.token,body:{key:'business.hours',rowVersion:0,value:{weekdays:'06:00-20:00'}}}));assert.equal(settingSaved.rowVersion,1);const settingRead=await json(await call('/api/settings',{token:auth.token}));assert.equal(settingRead.items.find(x=>x.key==='business.hours').value.weekdays,'06:00-20:00');report.tests.push('owner-only encrypted settings read/write and optimistic versioning');
 const managerSessions=await json(await call(`/api/admins/${manager.id}/sessions`,{token:auth.token}));assert.ok(managerSessions.items.some(x=>x.active));
 const ownerList=await json(await call('/api/admins',{token:auth.token}));const ownerRow=ownerList.items.find(x=>x.id===auth.user.id);assert.equal((await call(`/api/admins/${auth.user.id}`,{method:'PATCH',token:auth.token,body:{expectedUpdatedAt:ownerRow.updated_at,role:'manager'}})).status,409);
 const managerRow=ownerList.items.find(x=>x.id===manager.id),resetSalt=randomBytes(16),resetPassword='synthetic-reset-manager-password',resetVerifier=await derivePasswordVerifier(resetPassword,resetSalt);

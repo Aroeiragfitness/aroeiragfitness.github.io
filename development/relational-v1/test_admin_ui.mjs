@@ -1,0 +1,15 @@
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+const html=await readFile(new URL('./admin/index.html',import.meta.url),'utf8');
+const js=await readFile(new URL('./admin/admin.js',import.meta.url),'utf8');
+const css=await readFile(new URL('./admin/admin.css',import.meta.url),'utf8');
+const visual=await readFile(new URL('./admin/visual.css',import.meta.url),'utf8');
+const config=await readFile(new URL('./admin/config.js',import.meta.url),'utf8');
+for(const page of ['dashboard','students','finance','plans','admins','migration','backup','settings'])assert.match(html,new RegExp(`data-page="${page}"`),`${page} navigation present`);
+for(const feature of ['renderDashboard','renderStudents','renderStudent','renderFinance','renderPlans','renderAdmins','renderMigration','renderBackup','renderSettings'])assert.ok(js.includes(feature),`${feature} handler exists`);
+for(const api of ['/api/dashboard/summary','/api/students','/api/memberships','/api/charges','/api/receipts','/api/payments','/api/physical-assessments','/api/plans','/api/admins','/api/migrations/import','/api/security/key-rotation','/api/settings'])assert.ok(js.includes(api),`${api} integration exists`);
+assert.match(html,/Content-Security-Policy/);assert.match(html,/script-src 'self'/);assert.match(html,/connect-src 'self' https:\/\/\*\.workers\.dev/);
+assert.match(css,/@media\(max-width:760px\)/);assert.match(css,/@media\(max-width:390px\)/);assert.match(css,/\.student-card/);assert.match(css,/\.table-wrap\{overflow-x:auto/);assert.match(visual,/black\/gold visual identity/);
+assert.match(config,/apiBase: ''/);assert.match(js,/API===LEGACY/);assert.match(js,/credentials:'omit'/);assert.match(js,/sessionStorage\.setItem/);assert.ok(!js.includes('localStorage.setItem'));
+assert.match(js,/Não há botão demonstrativo nem ação simulada/);assert.match(js,/Não execute migração real nesta etapa/);
+console.log(JSON.stringify({ok:true,checks:['navigation/renderers for all admin pages','API route wiring','same-origin scripts and restricted connections','desktop/mobile responsive layout contracts','legacy production API blocked by default','backup and migration limitations shown explicitly']}));

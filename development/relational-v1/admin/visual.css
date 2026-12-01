@@ -1,0 +1,15 @@
+/* Aroeira G Fitness retains the published black/gold visual identity. */
+:root{--green:#f3c544;--green2:#e0ae22}
+.brand-mark{background:linear-gradient(145deg,#ffe58b,#e0ae22);color:#151108;box-shadow:0 8px 25px #e0ae2233}
+.eyebrow{color:#f3c544}
+.nav-item.active{background:#292314;color:#f6d36c;border-color:#57491f}
+.nav-item.active .nav-icon{color:#f3c544}
+.button.primary{background:#e0ae22;color:#171307;border-color:#f3c544}
+.button.primary:hover{background:#f3c544}
+button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,summary:focus-visible{outline-color:#f3c544}
+.kpi-icon{background:#2b2514;color:#f3c544}
+.status.good,.connection i{color:#65d895}
+.status.good{background:#18221a;border-color:#344337}
+.status.warn{background:#282216}
+[hidden]{display:none!important}
+.inline-check{display:flex;align-items:center;gap:9px}.inline-check input{width:17px;height:17px;min-height:0;accent-color:#f3c544}.plain-list{color:#bbc5bc;line-height:2}.setting-value{white-space:pre-wrap;overflow-wrap:anywhere;color:#aebbad;background:#0d110e;border:1px solid var(--border);border-radius:9px;padding:10px;max-height:130px;overflow:auto;font-size:10px;margin:8px 0 0}
