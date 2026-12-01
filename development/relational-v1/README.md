@@ -23,7 +23,7 @@
 - `backup.py` — criptografa um export SQL já obtido, não faz por si só a extração do Cloudflare. O endpoint/app para exportar e restaurar backup independentemente ainda precisa de UI e validação autenticada.
 - `auth-client.js` — derivação PBKDF2 no cliente, prova HMAC de desafio único e provisionamento inicial.
 - `legacy_migration.py` / `migration_tool.py` — decriptação do formato v1 a partir de backup explicitamente fornecido, normalização e bundle cifrado. Preserva a data legada de pagamento sem inventar hora, e preserva campos/metadados não mapeados. Indicadores cadastrais ou de matrícula ambíguos geram findings; data vencida não cria dívida nem define status cadastral. Planos com preço/nome desconhecido ficam desativados e sinalizados.
-- `import_bundle.py` — importador transacional/idempotente para ensaio SQLite local; valida envelope, referências, FKs, contagens e soma financeira e cifra PII/avaliações/arquivo/findings. `d1_importer.js` acrescenta caminho D1 com manifest/triggers e mesmo conjunto de salvaguardas. Ainda requer prova no runtime CI e não foi usado em produção.
+- `import_bundle.py` — importador transacional/idempotente para ensaio SQLite local. `d1_importer.js` acrescenta caminho D1 com manifest/triggers; passou no runtime Miniflare com bundle integral sintético. Não foi usado em D1 remoto/produtivo nem com dados reais.
 - `backup.py` — criptografa export SQL como envelope versionado scrypt + AES-GCM; autentica data, SHA-256, versão/marca de esquema, contagens de tabelas e integridade SQLite. Lê envelope v1 e grava v2. Valida antes de produzir arquivo SQL local; não restaura automaticamente no D1 nem prova backup atual da produção.
 - `test_relational.py` — testes sintéticos em SQLite local.
 
@@ -43,8 +43,9 @@ Financeiro usa centavos inteiros, registros de pagamento append-only, idempotenc
 
 - Python + SQLite local, sem dados reais: `python3 -m unittest -v` — **14 testes aprovados** para FKs, centavos, unicidade, imutabilidade, concorrência financeira, zero geração de dívida na migração, preservação de campos sem correspondência/metadados, findings para situação cadastral ambígua, importação sintética transacional e idempotente, cifragem/restauração e round-trip de backup.
 - **18 cenários de integração da API** executam o Worker diretamente num harness local com SQLite transacional: bootstrap/login challenge, import D1 cifrado + replay/rejeição bloqueante, leitura privada bloqueada, CRUD cifrado e filtros, concorrência otimista, avaliações, rotação multi-chave, snapshot de plano, cobrança/recebimento e painel, concorrência/idempotência e estornos alocados, controle de administradores/redefinição/revogação, expiração de sessão e rate limit.
-- A suíte local SQLite continua sendo um harness de contrato, não Runtime Cloudflare. CI agora também executa schema por Wrangler D1 local e fluxo de Worker/CRUD/importação em Miniflare D1; resultado precisa ser conferido antes de declarar passagem.
-- Os números de cenários e o último CI aprovado serão atualizados após executar esta revisão com Wrangler/Miniflare. Nenhum teste de produção ou deploy faz parte deste fluxo.
+- **CI da revisão `8a82ad33…` passou**, run [46706952855](https://github.com/liderancaindigofabio-lab/aroeiragfitness/actions/runs/46706952855): 14 testes Python, 18 cenários API no adapter SQLite, execução de schema no D1 local via Wrangler e teste Miniflare com binding D1. Miniflare cobriu auth, allowlist de origin, estudantes, plano/matrícula/cobrança, recebimento, resumo e import D1 transacional/idempotente.
+- A rotação de chaves e operações de administradores foram validadas nos 18 cenários da API via harness SQLite, não em Miniflare. Nenhum teste usou produção, credenciais reais ou deploy.
+- O teste de runtime usa D1 local efêmero com fixtures sintéticas; não é homologação na conta real nem valida quotas/cobrança da Cloudflare.
 
 Não foi executado D1 remoto, benchmark real, teste biométrico/financeiro real, navegador final nem deploy.
 
@@ -52,17 +53,17 @@ Não foi executado D1 remoto, benchmark real, teste biométrico/financeiro real,
 
 - A ferramenta exige backup cifrado explícito, senha lida interativamente e chave de aplicação somente no ambiente privado. O relatório traz contagens, digest e achados sem nomes. Dados sem correspondência são mantidos no arquivo legado cifrado.
 - Pagamentos sem data/valor válido e IDs duplicados geram finding; os suspeitos não são descartados nem corrigidos automaticamente.
-- O importador D1 passou a existir na branch e está bloqueado por findings críticos; seu ensaio Miniflare aplica bundle cifrado, exige zero findings bloqueantes, testa replay idempotente e impede commit sem comparar todos os IDs/contagens e total financeiro. Isso é homologação isolada, não autorização para executar em uma base real.
+- O importador D1 aplica bundle cifrado em Miniflare, recusa findings bloqueantes, verifica manifest de IDs/contagens/totais antes do commit e testa reexecução idempotente. Findings de revisão ficam sinalizados; ninguém deve tratá-los como aprovados automaticamente.
 - `backup.py` passou round-trip sintético cifrado e integridade SQLite local. Não há export real D1, backup independente do banco real nem restauração de produção comprovados.
 - A migração definitiva permanece bloqueada até backup real/independente, teste de restauração isolado, Analytics/plano, autorização de uso de cópia real, importador e comparação integral. Rollback exige reconciliar operações novas; copiar de volta o cofre antigo não inclui gravações posteriores.
 
 ## Trabalho ainda necessário antes de entrega operacional
 
 1. Fazer o frontend responsivo novo e integrar cada tela/ação aos endpoints reais; não foi iniciada nesta branch. O frontend atual segue no modelo de cofre e não deve ser apontado para esta API.
-2. Executar Worker em Wrangler/Miniflare ou compatibilidade D1 local, medir CPU/latência/limites e homologar cada rota no runtime-alvo; o harness SQLite não prova isso.
-3. Fazer revisão criptográfica independente; completar keyring, geração/armazenamento/versionamento/rotação/recuperação e teste de descriptografia após troca de chave. Obter aprovação expressa da mudança de confiança do cofre antes de produção.
-4. Completar autenticação administrativa: gerenciamento seguro de senha e recuperação, autorização por papel em todas as rotas, revogação administrativa e proteção de força bruta. Revisar 2FA, permissões Cloudflare/GitHub e CORS/domínios no ambiente final.
-5. Implementar adaptador/importador idempotente para D1 isolado; importador atual só escreve SQLite local. Validar pelo digest, IDs e valores sem corrigir automaticamente findings históricos.
+2. Runtime local Worker/Miniflare e schema Wrangler/D1 passaram; medir CPU/latência/limites em ambiente alvo e validar todas as rotas/fluxos administrativos, pois Miniflare cobriu apenas subset representativo.
+3. Revisão criptográfica independente, cópia de recuperação custodiada e teste formal de perda/restauro ainda pendentes. A rotação versionada existe no draft e passou no harness SQLite, mas falta ensaio da rotação completa em runtime D1 e confirmação de backup independente. Aprovação expressa do modelo de confiança continua obrigatória.
+4. Cadastro/redefinição de gestor, RBAC owner/manager, sessões, revogação e limite de tentativas por IP estão implementados/testados. MFA e rate limit distribuído resistente a IP spoofing/variação de edge permanecem pendentes; revisar CORS/domínios e permissões finais.
+5. Import D1 passa bundle sintético no Miniflare. Falta cópia real cifrada autorizada para ensaio D1 isolado, revisão e aprovação de findings, e contagens reais sem PII antes de qualquer corte.
 6. Confirmar plano e quotas reais (Billing/Analytics); não houve confirmação de conta Free, consumo de Worker/D1 ou outros serviços potencialmente faturáveis. Sem upgrade/cartão.
 7. Criar export independente real, backup cifrado com revisão/data/counts, testar restauração isolada e plano de rollback com reconciliação de escrita pós-corte; scripts atuais só foram testados com SQL sintético.
 8. Verificar sincronização de todos os aparelhos administrativos antes da fotografia real. O backend só mostra o cofre sincronizado, não caches locais desconectados.
