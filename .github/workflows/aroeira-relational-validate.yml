@@ -36,6 +36,18 @@ jobs:
         run: cd development/relational-v1 && npm run test:ui
       - name: Run service-worker cache isolation tests
         run: cd development/relational-v1 && npm run test:pwa
+      - name: Install Chromium for authenticated local UI tests
+        run: cd development/relational-v1 && npx playwright install --with-deps chromium
+      - name: Run authenticated browser flows and responsive screenshots against isolated Miniflare D1
+        run: cd development/relational-v1 && npm run test:e2e
+      - name: Upload synthetic browser screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: aroeira-admin-ui-e2e-screenshots
+          path: development/relational-v1/test-results/screenshots/*.png
+          if-no-files-found: warn
+          retention-days: 14
       - name: Run Worker API integration tests against local SQLite adapter
         run: cd development/relational-v1 && npm run test:api
       - name: Apply schema to local Wrangler D1

@@ -1,6 +1,7 @@
 .dev.vars
 .wrangler/
 node_modules/
+test-results/
 __pycache__/
 *.pyc
 *.agfb
