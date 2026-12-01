@@ -5,16 +5,17 @@ import { bootstrapOwner, loginWithChallenge } from './auth-client.js';
 
 const schema=await readFile(new URL('./schema.sql',import.meta.url),'utf8');
 function splitSQL(sql){
-  const out=[];let current='',single=false,double=false,backtick=false,trigger=false;
+  const out=[];let current='',chunk='',single=false,double=false,backtick=false,trigger=false;
   for(let i=0;i<sql.length;i++){
-    const c=sql[i],n=sql[i+1];current+=c;
+    const c=sql[i];current+=c;chunk+=c;
     if(!double&&!backtick&&c==="'"&&sql[i-1]!=='\\')single=!single;
     else if(!single&&!backtick&&c==='"'&&sql[i-1]!=='\\')double=!double;
     else if(!single&&!double&&c==='`')backtick=!backtick;
     if(single||double||backtick||c!==';')continue;
     if(!trigger&&/^\s*CREATE\s+TRIGGER\b/i.test(current))trigger=true;
-    if(trigger){if(/\bEND\s*;\s*$/i.test(current)){out.push(current.trim());current='';trigger=false;}}
+    if(trigger){if(/^\s*END\s*;\s*$/i.test(chunk)){out.push(current.trim());current='';trigger=false;} }
     else{out.push(current.trim());current='';}
+    chunk='';
   }
   if(current.trim())out.push(current.trim());return out.filter(x=>x&&!/^PRAGMA\b/i.test(x));
 }
@@ -22,7 +23,7 @@ const env={ALLOWED_ORIGIN:'http://localhost:8788',APP_DATA_KEY:Buffer.alloc(32,7
 const mf=new Miniflare({modules:true,modulesRules:[{type:'ESModule',include:['**/*.js']}],scriptPath:new URL('./worker.js',import.meta.url).pathname,compatibilityDate:'2026-08-06',d1Databases:{DB:'aroeira-relational-runtime-test'},bindings:env});
 const base='http://localhost:8788';
 try{
-  const db=await mf.getD1Database('DB');const statements=splitSQL(schema);assert.ok(statements.length>100);for(let i=0;i<statements.length;i+=50)await db.batch(statements.slice(i,i+50).map(sql=>db.prepare(sql)));
+  const db=await mf.getD1Database('DB');const statements=splitSQL(schema);assert.ok(statements.length>40);for(let i=0;i<statements.length;i+=50)await db.batch(statements.slice(i,i+50).map(sql=>db.prepare(sql)));
   globalThis.fetch=(url,opts={})=>mf.dispatchFetch(url,opts);
   const health=await mf.dispatchFetch(`${base}/api/health`);assert.equal(health.status,200);assert.equal((await health.json()).ok,true);
   const badOrigin=await mf.dispatchFetch(`${base}/api/auth/challenge`,{method:'POST',headers:{Origin:'https://evil.invalid','Content-Type':'application/json'},body:JSON.stringify({username:'none'})});assert.equal(badOrigin.status,403);
