@@ -94,6 +94,8 @@ const reverse=await json(await call(`/api/payments/${payment.id}/reversals`,{met
 assert.ok(reverse.id);
 const chargeBalance=await DB.prepare('SELECT allocated_cents,balance_cents,calculated_status FROM v_monthly_charge_balance WHERE id=?1').bind(charge.id).first();
 assert.equal(chargeBalance.allocated_cents,4990);assert.equal(chargeBalance.balance_cents,2000);assert.equal(chargeBalance.calculated_status,'partial');
+const chargeReopenedAgain=await json(await call(`/api/payments/${payment.id}/allocations`,{method:'POST',token:auth.token,headers:{'Idempotency-Key':'allocation-after-reversal-0001'},body:{chargeId:charge.id,amountCents:2000}}));
+assert.ok(chargeReopenedAgain.id);assert.equal((await DB.prepare('SELECT calculated_status FROM v_monthly_charge_balance WHERE id=?1').bind(charge.id).first()).calculated_status,'paid');
 const payList=await json(await call('/api/payments',{token:auth.token}));assert.equal(payList.items[0].status,'partially_refunded');assert.equal(payList.items[0].net_received_cents,4990);
 report.tests.push('atomic payment allocation and partial reversal reopen charge, preserving original payment');
 const secondCharge=await json(await call('/api/charges',{method:'POST',token:auth.token,body:{membershipId:membership.id,periodKey:'2027-01',dueOn:'2027-01-10'}}));

@@ -451,8 +451,10 @@ async function route(req, env) {
       env.DB.prepare('INSERT INTO payment_allocations(id,payment_id,charge_id,amount_cents,idempotency_key,created_at) VALUES(?1,?2,?3,?4,?5,?6)')
         .bind(id,paymentId,chargeId,b.amountCents,idem,now),
       env.DB.prepare(`UPDATE monthly_charges SET status=CASE
-        WHEN (SELECT COALESCE(SUM(amount_cents),0) FROM payment_allocations WHERE charge_id=?1)>=amount_cents THEN 'paid'
-        WHEN (SELECT COALESCE(SUM(amount_cents),0) FROM payment_allocations WHERE charge_id=?1)>0 THEN 'partial' ELSE 'open' END, updated_at=?2 WHERE id=?1`).bind(chargeId,now),
+        WHEN (SELECT COALESCE(SUM(amount_cents),0) FROM payment_allocations WHERE charge_id=?1)
+           - (SELECT COALESCE(SUM(amount_cents),0) FROM payment_allocation_reversals ar JOIN payment_allocations a ON a.id=ar.allocation_id WHERE a.charge_id=?1)>=amount_cents THEN 'paid'
+        WHEN (SELECT COALESCE(SUM(amount_cents),0) FROM payment_allocations WHERE charge_id=?1)
+           - (SELECT COALESCE(SUM(amount_cents),0) FROM payment_allocation_reversals ar JOIN payment_allocations a ON a.id=ar.allocation_id WHERE a.charge_id=?1)>0 THEN 'partial' ELSE 'open' END, updated_at=?2 WHERE id=?1`).bind(chargeId,now),
       env.DB.prepare(a.sql).bind(...a.args)
     ]);
     return json({ id, paymentId, chargeId, amountCents: b.amountCents }, 201, origin, env);
