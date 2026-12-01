@@ -60,8 +60,9 @@ class RelationalSchemaTests(unittest.TestCase):
   self.db.execute("INSERT INTO payment_allocations VALUES('alloc-1','pay-1','charge-1',6990,'allocation-idem-0001','2026')")
   self.db.execute("INSERT INTO payment_reversals(id,payment_id,amount_cents,reversed_at,reason_ciphertext,request_digest,idempotency_key,recorded_by,created_at) VALUES('rev-1','pay-1',3000,'2026-12-02','cipher','digest','reversal-idem-0001','admin-1','2026')")
   self.db.execute("INSERT INTO payment_allocation_reversals VALUES('ar-1','rev-1','alloc-1',3000,'alloc-rev-idem-000001','2026')")
+  self.db.execute("INSERT INTO payment_allocations VALUES('alloc-2','pay-1','charge-1',2000,'allocation-idem-0002','2026')")
   row=self.db.execute("SELECT allocated_cents,balance_cents,calculated_status FROM v_monthly_charge_balance WHERE id='charge-1'").fetchone()
-  self.assertEqual(tuple(row),(3990,3000,'partial'))
+  self.assertEqual(tuple(row),(5990,1000,'partial'))
   self.assertEqual(self.db.execute("SELECT COUNT(*) FROM payments WHERE id='pay-1'").fetchone()[0],1)
   with self.assertRaises(sqlite3.IntegrityError): self.db.execute("INSERT INTO payment_allocation_reversals VALUES('ar-2','rev-1','alloc-1',5000,'alloc-rev-idem-000002','2026')")
  def test_batch_failure_rolls_back(self):

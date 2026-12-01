@@ -133,9 +133,9 @@ CREATE TABLE IF NOT EXISTS payment_allocations (
   charge_id TEXT NOT NULL REFERENCES monthly_charges(id) ON DELETE RESTRICT,
   amount_cents INTEGER NOT NULL CHECK (amount_cents > 0 AND typeof(amount_cents)='integer'),
   idempotency_key TEXT NOT NULL UNIQUE,
-  created_at TEXT NOT NULL,
-  UNIQUE(payment_id, charge_id)
+  created_at TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_payment_allocations_payment_charge ON payment_allocations(payment_id,charge_id);
 CREATE INDEX IF NOT EXISTS idx_payment_allocations_charge ON payment_allocations(charge_id);
 
 CREATE TABLE IF NOT EXISTS payment_reversals (
@@ -261,9 +261,13 @@ WHEN NOT EXISTS(SELECT 1 FROM payment_allocations WHERE idempotency_key=NEW.idem
 BEGIN
   SELECT CASE WHEN COALESCE((SELECT student_id FROM payments WHERE id = NEW.payment_id),'') != COALESCE((SELECT m.student_id FROM monthly_charges c JOIN memberships m ON m.id=c.membership_id WHERE c.id=NEW.charge_id),'')
     THEN RAISE(ABORT, 'allocation_student_mismatch') END;
-  SELECT CASE WHEN COALESCE((SELECT SUM(amount_cents) FROM payment_allocations WHERE payment_id=NEW.payment_id),0) + NEW.amount_cents > COALESCE((SELECT amount_cents FROM payments WHERE id=NEW.payment_id),0)
+  SELECT CASE WHEN COALESCE((SELECT SUM(amount_cents) FROM payment_allocations WHERE payment_id=NEW.payment_id),0)
+      - COALESCE((SELECT SUM(ar.amount_cents) FROM payment_allocation_reversals ar JOIN payment_allocations a ON a.id=ar.allocation_id WHERE a.payment_id=NEW.payment_id),0)
+      + NEW.amount_cents > COALESCE((SELECT amount_cents FROM payments WHERE id=NEW.payment_id),0)
     THEN RAISE(ABORT, 'payment_overallocated') END;
-  SELECT CASE WHEN COALESCE((SELECT SUM(amount_cents) FROM payment_allocations WHERE charge_id=NEW.charge_id),0) + NEW.amount_cents > COALESCE((SELECT amount_cents FROM monthly_charges WHERE id=NEW.charge_id),0)
+  SELECT CASE WHEN COALESCE((SELECT SUM(amount_cents) FROM payment_allocations WHERE charge_id=NEW.charge_id),0)
+      - COALESCE((SELECT SUM(ar.amount_cents) FROM payment_allocation_reversals ar JOIN payment_allocations a ON a.id=ar.allocation_id WHERE a.charge_id=NEW.charge_id),0)
+      + NEW.amount_cents > COALESCE((SELECT amount_cents FROM monthly_charges WHERE id=NEW.charge_id),0)
     THEN RAISE(ABORT, 'charge_overallocated') END;
 END;
 
