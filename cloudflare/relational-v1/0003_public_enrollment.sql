@@ -58,3 +58,10 @@ CREATE TABLE IF NOT EXISTS enrollment_effectuations (
  performed_by TEXT NOT NULL REFERENCES admins(id) ON DELETE RESTRICT,
  created_at TEXT NOT NULL
 );
+CREATE TRIGGER IF NOT EXISTS enrollment_effectuation_integrity
+BEFORE INSERT ON enrollment_effectuations
+WHEN (SELECT COUNT(*) FROM memberships m WHERE m.id IN (SELECT value FROM json_each(NEW.membership_ids_json))) != json_array_length(NEW.membership_ids_json)
+  OR (SELECT COUNT(*) FROM students s WHERE s.id IN (SELECT value FROM json_each(NEW.student_ids_json))) != json_array_length(NEW.student_ids_json)
+BEGIN
+  SELECT RAISE(ABORT,'enrollment_effectuation_incomplete');
+END;
