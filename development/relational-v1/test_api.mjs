@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { readFile, rm } from 'node:fs/promises';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import worker from './worker.js';
 import { bootstrapOwner, loginWithPassword, derivePasswordVerifier } from './auth-client.js';
 
@@ -28,20 +28,21 @@ const schema=await readFile(new URL('./schema.sql',import.meta.url),'utf8');
 await rm(DBFILE,{force:true});
 function py(payload){
  globalThis.__lastDbSql=payload.sql||(payload.statements?.length?payload.statements.at(-1).sql:'');
- const r=spawnSync('python3',[bridge],{input:JSON.stringify({...payload,db:DBFILE}),encoding:'utf8'});
+ const r=spawnSync('python3',[bridge],{input:JSON.stringify({...payload,db:payload.db||DBFILE}),encoding:'utf8'});
  let value; try{value=JSON.parse(r.stdout)}catch{throw new Error(`SQLite bridge failed: ${r.stderr} ${r.stdout}`)}
  if(r.status!==0||!value.ok){globalThis.__lastDbError=value.error||r.stderr;throw new Error(value.error||r.stderr||'sqlite bridge error')}
  return value.result;
 }
 py({op:'init',schema});
 class Statement{
- constructor(sql,args=[]){this.sql=sql;this.args=args}
- bind(...args){return new Statement(this.sql,args)}
- async first(){return py({op:'execute',sql:this.sql,args:this.args}).rows[0]||null}
- async all(){const r=py({op:'execute',sql:this.sql,args:this.args});return {results:r.rows,success:true,meta:{changes:r.changes}}}
- async run(){const r=py({op:'execute',sql:this.sql,args:this.args});return {success:true,meta:{changes:r.changes,last_row_id:r.lastRowId}}}
+ constructor(sql,args=[],dbfile=DBFILE){this.sql=sql;this.args=args;this.dbfile=dbfile}
+ bind(...args){return new Statement(this.sql,args,this.dbfile)}
+ async first(){return py({op:'execute',sql:this.sql,args:this.args,db:this.dbfile}).rows[0]||null}
+ async all(){const r=py({op:'execute',sql:this.sql,args:this.args,db:this.dbfile});return {results:r.rows,success:true,meta:{changes:r.changes}}}
+ async run(){const r=py({op:'execute',sql:this.sql,args:this.args,db:this.dbfile});return {success:true,meta:{changes:r.changes,last_row_id:r.lastRowId}}}
 }
-const DB={prepare(sql){return new Statement(sql)},async batch(stmts){return py({op:'batch',statements:stmts.map(s=>({sql:s.sql,args:s.args}))}).map(r=>({success:true,meta:{changes:r.changes,last_row_id:r.lastRowId}}))}};
+function makeDB(dbfile=DBFILE){return {prepare(sql){return new Statement(sql,[],dbfile)},async batch(stmts){return py({op:'batch',db:dbfile,statements:stmts.map(s=>({sql:s.sql,args:s.args}))}).map(r=>({success:true,meta:{changes:r.changes,last_row_id:r.lastRowId}}))}}}
+const DB=makeDB();
 const APP_DATA_KEY=randomBytes(32).toString('base64');
 const env={DB,ALLOWED_ORIGIN:'https://aroeira-test.invalid',APP_DATA_KEY,AUDIT_HMAC_KEY:randomBytes(32).toString('base64'),RATE_LIMIT_PEPPER:randomBytes(32).toString('base64'),AUTH_BOOTSTRAP_SECRET:'synthetic-bootstrap-secret-only'};
 const base='https://aroeira-test.invalid';
@@ -52,6 +53,18 @@ async function call(path,{method='GET',token,body,headers={}}={}){
 }
 async function json(res){const text=await res.text();try{return JSON.parse(text)}catch{return {text}}}
 const report={tests:[]};
+// Production cutover must reuse the existing administrator's verified password
+// once, then persist only the new PBKDF2 verifier (no password bootstrap secret).
+const LEGACY_DBFILE='/tmp/aroeira-relational-legacy-bootstrap.sqlite';await rm(LEGACY_DBFILE,{force:true});py({op:'init',schema,db:LEGACY_DBFILE});
+const legacyDB=makeDB(LEGACY_DBFILE),legacyPassword='synthetic-existing-admin-password-2026',legacySalt=Buffer.from(randomBytes(16)).toString('base64url');
+const legacyHash=createHash('sha256').update(`${legacySalt}:${legacyPassword}`).digest('hex');
+const legacyEnv={...env,DB:legacyDB,AUTH_BOOTSTRAP_SECRET:undefined,LEGACY_ADMIN_USERNAME:'Admin',LEGACY_ADMIN_SALT:legacySalt,LEGACY_ADMIN_HASH:legacyHash};
+const legacyFetch=globalThis.fetch;let legacyAuth;
+globalThis.fetch=async(url,opts={})=>{const req=new Request(String(url),opts),h=new Headers(req.headers);h.set('Origin',legacyEnv.ALLOWED_ORIGIN);return worker.fetch(new Request(req,{headers:h}),legacyEnv)};
+try{legacyAuth=await loginWithPassword(base,'Admin',legacyPassword)}finally{globalThis.fetch=legacyFetch}
+assert.ok(legacyAuth.token);const upgraded=await legacyDB.prepare('SELECT password_algorithm,password_iterations,password_salt,password_hash FROM admins WHERE username=?1').bind('Admin').first();
+assert.equal(upgraded.password_algorithm,'PBKDF2-SHA256');assert.equal(Number(upgraded.password_iterations),600000);assert.notEqual(upgraded.password_hash,legacyHash);assert.equal((await legacyDB.prepare('SELECT admin_id FROM admin_bootstrap_state WHERE id=1').first()).admin_id!==null,true);
+report.tests.push('one-time existing-admin login migration upgrades legacy verifier to salted PBKDF2 and closes bootstrap without storing plaintext');
 await assert.rejects(()=>bootstrapOwner(base,'too-short-owner','short',env.AUTH_BOOTSTRAP_SECRET),/16 caracteres/);report.tests.push('initial owner bootstrap rejects passwords shorter than 16 characters before network transmission');
 const salt=randomBytes(16);const password='synthetic-local-passphrase-long-enough-2026';
 const verifier=await (await import('./auth-client.js')).derivePasswordVerifier(password,salt);

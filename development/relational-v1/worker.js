@@ -173,15 +173,36 @@ async function route(req, env) {
     ]);
     const limits=await env.DB.prepare('SELECT ip_hash,attempts,reset_at FROM auth_rate_limits WHERE ip_hash IN (?1,?2)').bind(ipHash,accountHash).all();
     if(limits.results.some(x=>Date.parse(x.reset_at)>now&&Number(x.attempts)>8))return json({error:'RATE_LIMITED'},429,origin,env);
-    const admin=await env.DB.prepare('SELECT * FROM admins WHERE username=?1 AND active=1').bind(username).first();
-    let valid=false;
-    if(admin&&Number(admin.password_iterations)===KDF_ITERATIONS){
+    let admin=await env.DB.prepare('SELECT * FROM admins WHERE username=?1 AND active=1').bind(username).first();
+    const verifyPbkdf2=async row=>{
+      if(!row||Number(row.password_iterations)!==KDF_ITERATIONS||row.password_algorithm!=='PBKDF2-SHA256')return false;
       try{
         const material=await crypto.subtle.importKey('raw',encoder.encode(password),'PBKDF2',false,['deriveBits']);
-        const derived=new Uint8Array(await crypto.subtle.deriveBits({name:'PBKDF2',salt:unb64(admin.password_salt),iterations:KDF_ITERATIONS,hash:'SHA-256'},material,256));
-        const storedVerifier=unb64(admin.password_hash);
-        valid=storedVerifier.length===32&&eq(b64(derived),b64(storedVerifier));
-      }catch{valid=false}
+        const derived=new Uint8Array(await crypto.subtle.deriveBits({name:'PBKDF2',salt:unb64(row.password_salt),iterations:KDF_ITERATIONS,hash:'SHA-256'},material,256));
+        const storedVerifier=unb64(row.password_hash);
+        return storedVerifier.length===32&&eq(b64(derived),b64(storedVerifier));
+      }catch{return false}
+    };
+    let valid=await verifyPbkdf2(admin);
+    // One-time migration of the existing owner's login verifier: the old system
+    // stores SHA-256(salt:password). Compare it only in memory, then persist a
+    // fresh salted PBKDF2 verifier and remove the legacy Worker secrets afterward.
+    if(!admin&&env.LEGACY_ADMIN_SALT&&env.LEGACY_ADMIN_HASH&&username.toLowerCase()===(env.LEGACY_ADMIN_USERNAME||'admin').toLowerCase()){
+      const legacyDigest=b64(await digest(`${env.LEGACY_ADMIN_SALT}:${password}`));
+      const legacyExpected=String(env.LEGACY_ADMIN_HASH||'').trim().toLowerCase();
+      if(eq(Array.from(unb64(legacyDigest),x=>x.toString(16).padStart(2,'0')).join(''),legacyExpected)){
+        const salt=crypto.getRandomValues(new Uint8Array(16)),saltText=b64(salt),material=await crypto.subtle.importKey('raw',encoder.encode(password),'PBKDF2',false,['deriveBits']);
+        const derived=new Uint8Array(await crypto.subtle.deriveBits({name:'PBKDF2',salt,iterations:KDF_ITERATIONS,hash:'SHA-256'},material,256));
+        const id=uuid(),created=nowIso();
+        await env.DB.batch([
+          env.DB.prepare(`INSERT INTO admins(id,username,password_salt,password_hash,password_algorithm,password_iterations,role,active,created_at,updated_at)
+            SELECT ?1,?2,?3,?4,'PBKDF2-SHA256',?5,'owner',1,?6,?6 WHERE NOT EXISTS(SELECT 1 FROM admins)`).bind(id,username.trim(),saltText,b64(derived),KDF_ITERATIONS,created),
+          env.DB.prepare(`INSERT INTO admin_bootstrap_state(id,admin_id,initialized_at)
+            SELECT 1,id,?1 FROM admins WHERE username=?2 ON CONFLICT(id) DO NOTHING`).bind(created,username.trim())
+        ]);
+        admin=await env.DB.prepare('SELECT * FROM admins WHERE username=?1 AND active=1').bind(username).first();
+        valid=await verifyPbkdf2(admin);
+      }
     }
     if(!valid)return json({error:'INVALID_CREDENTIALS'},401,origin,env);
     await env.DB.batch([
