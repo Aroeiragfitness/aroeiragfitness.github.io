@@ -10,6 +10,8 @@ CREATE TABLE IF NOT EXISTS enrollment_requests (
   request_type TEXT NOT NULL CHECK(request_type IN ('new_student','existing_upgrade')),
   status TEXT NOT NULL DEFAULT 'new' CHECK(status IN ('new','awaiting_contact','in_progress','awaiting_student','approved','enrolled','cancelled','rejected')),
   plan_key TEXT NOT NULL,
+  plan_name_snapshot TEXT NOT NULL DEFAULT '',
+  plan_allocation_json TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(plan_allocation_json)),
   selected_muscle INTEGER NOT NULL CHECK(selected_muscle IN (0,1)),
   selected_functional INTEGER NOT NULL CHECK(selected_functional IN (0,1)),
   selected_aerobics INTEGER NOT NULL CHECK(selected_aerobics IN (0,1)),
@@ -28,6 +30,10 @@ CREATE TABLE IF NOT EXISTS enrollment_requests (
   updated_at TEXT NOT NULL,
   assigned_admin_id TEXT REFERENCES admins(id) ON DELETE RESTRICT,
   linked_student_id TEXT REFERENCES students(id) ON DELETE RESTRICT,
+  preferred_muscle TEXT CHECK(preferred_muscle IS NULL OR preferred_muscle IN ('morning','afternoon','evening','flexible')),
+  preferred_functional TEXT CHECK(preferred_functional IS NULL OR preferred_functional IN ('morning','afternoon','evening','flexible')),
+  preferred_aerobics TEXT CHECK(preferred_aerobics IS NULL OR preferred_aerobics IN ('morning','afternoon','evening','flexible')),
+  preferred_kids TEXT CHECK(preferred_kids IS NULL OR preferred_kids IN ('morning','afternoon','evening','flexible')),
   idempotency_key TEXT NOT NULL UNIQUE
 );
 CREATE INDEX IF NOT EXISTS idx_enrollment_requests_status_date ON enrollment_requests(status,submitted_at DESC);
@@ -62,6 +68,7 @@ CREATE TRIGGER IF NOT EXISTS enrollment_effectuation_integrity
 BEFORE INSERT ON enrollment_effectuations
 WHEN (SELECT COUNT(*) FROM memberships m WHERE m.id IN (SELECT value FROM json_each(NEW.membership_ids_json))) != json_array_length(NEW.membership_ids_json)
   OR (SELECT COUNT(*) FROM students s WHERE s.id IN (SELECT value FROM json_each(NEW.student_ids_json))) != json_array_length(NEW.student_ids_json)
+  OR EXISTS(SELECT 1 FROM memberships m JOIN json_each(NEW.membership_ids_json) j ON j.value=m.id WHERE m.student_id NOT IN (SELECT value FROM json_each(NEW.student_ids_json)))
 BEGIN
   SELECT RAISE(ABORT,'enrollment_effectuation_incomplete');
 END;
