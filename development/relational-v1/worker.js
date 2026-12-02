@@ -123,7 +123,7 @@ async function route(req, env) {
   if (req.method === 'GET' && path === '/api/health') return json({ ok: true, service: 'aroeira-relational-isolated', schema: 1 }, 200, origin, env);
   // Server-side migration freeze: reject all business mutations before route handlers run.
   // Login remains available so the owner can inspect the read-only system during the window.
-  if (env.WRITES_PAUSED === 'true' && !['GET','HEAD','OPTIONS'].includes(req.method) && path !== '/api/auth/login') {
+  if (env.WRITES_PAUSED === 'true' && !['GET','HEAD','OPTIONS'].includes(req.method) && !['/api/auth/login','/api/migrations/import'].includes(path)) {
     return json({ error: 'WRITES_PAUSED' }, 503, origin, env);
   }
 
