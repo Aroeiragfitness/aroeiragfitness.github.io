@@ -194,13 +194,12 @@ async function route(req, env) {
         const salt=crypto.getRandomValues(new Uint8Array(16)),saltText=b64(salt),material=await crypto.subtle.importKey('raw',encoder.encode(password),'PBKDF2',false,['deriveBits']);
         const derived=new Uint8Array(await crypto.subtle.deriveBits({name:'PBKDF2',salt,iterations:KDF_ITERATIONS,hash:'SHA-256'},material,256));
         const id=uuid(),created=nowIso();
-        await env.DB.batch([
-          env.DB.prepare(`INSERT INTO admins(id,username,password_salt,password_hash,password_algorithm,password_iterations,role,active,created_at,updated_at)
-            SELECT ?1,?2,?3,?4,'PBKDF2-SHA256',?5,'owner',1,?6,?6 WHERE NOT EXISTS(SELECT 1 FROM admins)`).bind(id,username.trim(),saltText,b64(derived),KDF_ITERATIONS,created),
-          env.DB.prepare(`INSERT INTO admin_bootstrap_state(id,admin_id,initialized_at)
-            SELECT 1,id,?1 FROM admins WHERE username=?2 ON CONFLICT(id) DO NOTHING`).bind(created,username.trim())
-        ]);
+        await env.DB.prepare(`INSERT INTO admins(id,username,password_salt,password_hash,password_algorithm,password_iterations,role,active,created_at,updated_at)
+          SELECT ?1,?2,?3,?4,'PBKDF2-SHA256',?5,'owner',1,?6,?6 WHERE NOT EXISTS(SELECT 1 FROM admins)`)
+          .bind(id,username.trim(),saltText,b64(derived),KDF_ITERATIONS,created).run();
         admin=await env.DB.prepare('SELECT * FROM admins WHERE username=?1 AND active=1').bind(username).first();
+        if(admin)await env.DB.prepare(`INSERT INTO admin_bootstrap_state(id,admin_id,initialized_at)
+          VALUES(1,?1,?2) ON CONFLICT(id) DO NOTHING`).bind(admin.id,created).run();
         valid=await verifyPbkdf2(admin);
       }
     }
