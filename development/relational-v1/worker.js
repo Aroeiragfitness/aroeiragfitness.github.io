@@ -121,6 +121,11 @@ async function route(req, env) {
   if (req.method === 'OPTIONS') return origin === env.ALLOWED_ORIGIN ? new Response(null, { status: 204, headers: headers(origin, env) }) : new Response(null, { status: 403 });
   const url = new URL(req.url), path = url.pathname;
   if (req.method === 'GET' && path === '/api/health') return json({ ok: true, service: 'aroeira-relational-isolated', schema: 1 }, 200, origin, env);
+  // Server-side migration freeze: reject all business mutations before route handlers run.
+  // Login remains available so the owner can inspect the read-only system during the window.
+  if (env.WRITES_PAUSED === 'true' && !['GET','HEAD','OPTIONS'].includes(req.method) && path !== '/api/auth/login') {
+    return json({ error: 'WRITES_PAUSED' }, 503, origin, env);
+  }
 
   // One-time, isolated-environment provisioning. Delete AUTH_BOOTSTRAP_SECRET
   // after use; this route is never enabled in the production worker in this phase.
@@ -145,61 +150,47 @@ async function route(req, env) {
     return json({ ok: true, adminId: id }, 201, origin, env);
   }
 
-  // Password KDF is done in the browser (PBKDF2-SHA256/600k); only a
-  // one-use HMAC challenge proof crosses the network. No password or KDF key is logged.
-  if (req.method === 'POST' && path === '/api/auth/challenge') {
-    const body = await bodyJson(req), username = String(body.username || '').trim().slice(0, 120);
-    if (!username) return json({ error: 'INVALID_REQUEST' }, 400, origin, env);
-    const ip = req.headers.get('CF-Connecting-IP') || 'unknown';
+  // Conventional password authentication over HTTPS. The password is sent only
+  // inside the TLS-protected request; the Worker verifies it against the existing
+  // PBKDF2-SHA256 verifier and never logs or persists plaintext credentials.
+  if (req.method === 'POST' && path === '/api/auth/challenge') return json({ error: 'NOT_FOUND' }, 404, origin, env);
+  if (req.method === 'POST' && path === '/api/auth/login') {
+    const body = await bodyJson(req), username = String(body.username || '').trim().slice(0, 120), password = body.password;
+    if (!username || typeof password !== 'string' || password.length > 1024) return json({ error: 'INVALID_CREDENTIALS' }, 401, origin, env);
     if(!env.RATE_LIMIT_PEPPER||unb64(env.RATE_LIMIT_PEPPER).length<32)return json({error:'AUTH_NOT_CONFIGURED'},503,origin,env);
+    const ip = req.headers.get('CF-Connecting-IP') || 'unknown';
     const ipHash = b64(await digest(`${env.RATE_LIMIT_PEPPER}:ip:${ip}`));
     const accountHash = b64(await digest(`${env.RATE_LIMIT_PEPPER}:account:${username.toLowerCase()}`));
-    const now = Date.now(), limitSql=`INSERT INTO auth_rate_limits(ip_hash,attempts,reset_at) VALUES(?1,1,?2)
+    const now=Date.now(), resetAt=new Date(now+15*60_000).toISOString();
+    const upsert=`INSERT INTO auth_rate_limits(ip_hash,attempts,reset_at) VALUES(?1,1,?2)
       ON CONFLICT(ip_hash) DO UPDATE SET attempts=CASE WHEN auth_rate_limits.reset_at<=?3 THEN 1 ELSE auth_rate_limits.attempts+1 END,
       reset_at=CASE WHEN auth_rate_limits.reset_at<=?3 THEN ?2 ELSE auth_rate_limits.reset_at END`;
-    const [ipLimit,accountLimit]=await Promise.all([
-      env.DB.prepare('SELECT attempts,reset_at FROM auth_rate_limits WHERE ip_hash=?1').bind(ipHash).first(),
-      env.DB.prepare('SELECT attempts,reset_at FROM auth_rate_limits WHERE ip_hash=?1').bind(accountHash).first()
-    ]);
-    if ([ipLimit,accountLimit].some(x=>x&&Date.parse(x.reset_at)>now&&Number(x.attempts)>=8)) return json({ error: 'RATE_LIMITED' }, 429, origin, env);
+    // D1 batch serializes both counters so failed guesses are bounded per IP and
+    // normalized account even when an attacker spreads requests over many IPs.
     await env.DB.batch([
-      env.DB.prepare(limitSql).bind(ipHash,new Date(now+15*60_000).toISOString(),nowIso()),
-      env.DB.prepare(limitSql).bind(accountHash,new Date(now+15*60_000).toISOString(),nowIso())
+      env.DB.prepare(upsert).bind(ipHash,resetAt,nowIso()),
+      env.DB.prepare(upsert).bind(accountHash,resetAt,nowIso())
     ]);
-    const id = uuid(), nonce = b64(crypto.getRandomValues(new Uint8Array(32)));
-    await env.DB.prepare('DELETE FROM auth_challenges WHERE expires_at<?1').bind(nowIso()).run();
-    await env.DB.prepare('INSERT INTO auth_challenges(id,username,nonce,ip_hash,expires_at,created_at) VALUES(?1,?2,?3,?4,?5,?6)')
-      .bind(id, username, nonce, ipHash, new Date(now + 5 * 60_000).toISOString(), nowIso()).run();
-    // Same shape for unknown usernames; client derives against a random salt.
-    const admin = await env.DB.prepare('SELECT password_salt,password_iterations FROM admins WHERE username=?1 AND active=1').bind(username).first();
-    return json({ challengeId: id, nonce, salt: admin?.password_salt || b64(crypto.getRandomValues(new Uint8Array(16))), iterations: admin?.password_iterations || KDF_ITERATIONS }, 200, origin, env);
-  }
-  if (req.method === 'POST' && path === '/api/auth/login') {
-    const body = await bodyJson(req), username = String(body.username || '').trim().slice(0, 120);
-    const challenge = await env.DB.prepare('DELETE FROM auth_challenges WHERE id=?1 AND username=?2 AND expires_at>?3 RETURNING *').bind(String(body.challengeId || ''), username, nowIso()).first();
-    if (!challenge) return json({ error: 'INVALID_CREDENTIALS' }, 401, origin, env);
-    const admin = await env.DB.prepare('SELECT * FROM admins WHERE username=?1 AND active=1').bind(username).first();
-    if(!env.RATE_LIMIT_PEPPER||unb64(env.RATE_LIMIT_PEPPER).length<32)return json({error:'AUTH_NOT_CONFIGURED'},503,origin,env);
-    if (challenge.ip_hash !== b64(await digest(`${env.RATE_LIMIT_PEPPER}:ip:${req.headers.get('CF-Connecting-IP') || 'unknown'}`))) return json({ error: 'INVALID_CREDENTIALS' }, 401, origin, env);
-    let valid = false;
-    if (admin && Number(admin.password_iterations) === KDF_ITERATIONS) {
-      try {
-        const key = await crypto.subtle.importKey('raw', unb64(admin.password_hash), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
-        const msg = `${challenge.id}:${challenge.nonce}:${username.toLowerCase()}`;
-        const expected = b64(new Uint8Array(await crypto.subtle.sign('HMAC', key, encoder.encode(msg))));
-        valid = eq(expected, String(body.proof || ''));
-      } catch { valid = false; }
+    const limits=await env.DB.prepare('SELECT ip_hash,attempts,reset_at FROM auth_rate_limits WHERE ip_hash IN (?1,?2)').bind(ipHash,accountHash).all();
+    if(limits.results.some(x=>Date.parse(x.reset_at)>now&&Number(x.attempts)>8))return json({error:'RATE_LIMITED'},429,origin,env);
+    const admin=await env.DB.prepare('SELECT * FROM admins WHERE username=?1 AND active=1').bind(username).first();
+    let valid=false;
+    if(admin&&Number(admin.password_iterations)===KDF_ITERATIONS){
+      try{
+        const material=await crypto.subtle.importKey('raw',encoder.encode(password),'PBKDF2',false,['deriveBits']);
+        const derived=new Uint8Array(await crypto.subtle.deriveBits({name:'PBKDF2',salt:unb64(admin.password_salt),iterations:KDF_ITERATIONS,hash:'SHA-256'},material,256));
+        valid=eq(b64(derived),admin.password_hash);
+      }catch{valid=false}
     }
-    if (!valid) return json({ error: 'INVALID_CREDENTIALS' }, 401, origin, env);
-    const accountRateKey=b64(await digest(`${env.RATE_LIMIT_PEPPER}:account:${username.toLowerCase()}`));
+    if(!valid)return json({error:'INVALID_CREDENTIALS'},401,origin,env);
     await env.DB.batch([
-      env.DB.prepare('DELETE FROM auth_rate_limits WHERE ip_hash=?1').bind(challenge.ip_hash),
-      env.DB.prepare('DELETE FROM auth_rate_limits WHERE ip_hash=?1').bind(accountRateKey)
+      env.DB.prepare('DELETE FROM auth_rate_limits WHERE ip_hash=?1').bind(ipHash),
+      env.DB.prepare('DELETE FROM auth_rate_limits WHERE ip_hash=?1').bind(accountHash)
     ]);
-    const token = b64(crypto.getRandomValues(new Uint8Array(32))), tokenHash = b64(await digest(token)), sid = uuid(), now = Date.now();
-    await env.DB.prepare('DELETE FROM admin_sessions WHERE expires_at<?1 OR revoked_at<?2').bind(nowIso(),new Date(now-30*24*60*60_000).toISOString()).run();
+    const token = b64(crypto.getRandomValues(new Uint8Array(32))), tokenHash = b64(await digest(token)), sid = uuid(), time = Date.now();
+    await env.DB.prepare('DELETE FROM admin_sessions WHERE expires_at<?1 OR revoked_at<?2').bind(nowIso(),new Date(time-30*24*60*60_000).toISOString()).run();
     await env.DB.prepare('INSERT INTO admin_sessions(id,admin_id,token_hash,created_at,expires_at,last_seen_at) VALUES(?1,?2,?3,?4,?5,?4)')
-      .bind(sid, admin.id, tokenHash, nowIso(), new Date(now + 8 * 60 * 60_000).toISOString()).run();
+      .bind(sid, admin.id, tokenHash, nowIso(), new Date(time + 8 * 60 * 60_000).toISOString()).run();
     return json({ token, expiresIn: 28800, user: { id: admin.id, username: admin.username, role: admin.role } }, 200, origin, env);
   }
   if (req.method === 'POST' && path === '/api/auth/logout') {

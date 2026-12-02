@@ -2,11 +2,11 @@
 
 ## Indispensável antes de qualquer dado real/publicação
 
-- Senhas administrativas únicas de alta entropia (mínimo 16 caracteres no bootstrap/cadastro/redefinição), PBKDF2-SHA-256 (600 mil iterações) no browser e desafio de uso único; senha bruta não é enviada pela API. O protocolo HMAC challenge não substitui passkeys/OPAQUE: um transcript de desafio/prova permite tentativa offline de palpites; senha forte e correção do desenho são fundamentais.
+- Senhas administrativas únicas de alta entropia (mínimo 16 caracteres no bootstrap/cadastro/redefinição), envio somente por HTTPS sem cache e verificação PBKDF2-SHA-256 (600 mil iterações) com salt individual no Worker. O challenge/HMAC que permitia tentativa offline a partir de transcript foi removido. Limites por conta e IP reduzem tentativas online.
 - RBAC owner/manager aplicado no Worker, bootstrap de uso único com segredo, CORS allowlist, TLS, não cache de API, sessão bearer aleatória guardada como hash, expiração absoluta de 8h/inatividade de 30 min, logout, revogação e inativação de conta.
 - Proteção contra força bruta tanto por IP quanto por identificador de conta normalizado **guardado apenas como hash com pepper**, 8 desafios por janela de 15 minutos. O limite por conta impede distribuir tentativas entre IPs; não é garantia contra corrida/ataques volumétricos na edge. Verificar teste API correspondente antes de aceitar o próximo SHA.
 - AES-256-GCM com nonce aleatório para PII/configuração; chaves versionadas fora do banco e dos backups, `AUDIT_HMAC_KEY` separado. Só chave adequada permite abrir os campos após recuperação. Manter secret escrow sob custódia independente do backup de dados, com controle de acesso, cópia segura e teste documentado de recuperação antes de produção.
-- D1 com FKs, centavos inteiros, snapshots de plano, ledger append-only, idempotência, reconciliação e backup cifrado testado. Em restore, invalidar sessões e challenges antigos. Sem segredo/chave fora do arquivo de dados não há recuperação de PII.
+- D1 com FKs, centavos inteiros, snapshots de plano, ledger append-only, idempotência, reconciliação e backup cifrado testado. Em restore, invalidar sessões e qualquer estado temporário de autenticação antigo. Sem segredo/chave fora do arquivo de dados não há recuperação de PII.
 
 ## Recomendado como reforço para uma academia pequena
 
@@ -20,6 +20,6 @@
 
 ## Estado observado no draft
 
-Implementados em código e/ou testes de harness: PBKDF2 + challenge único, bootstrap one-shot, RBAC, expiração/revogação, allowlist de origin, IP+account rate limit no commit candidato atual, cifragem/versionamento de chaves e triggers financeiros. Só declare validados se o run do commit incluir `backend` verde. Não implementados: MFA, defesa distribuída além das cotas D1 por IP/conta, custódia real de chaves e revisão externa. Não habilitar dados produtivos com base apenas em testes sintéticos.
+Implementados em código e/ou testes de harness: autenticação por senha via HTTPS com verificação PBKDF2, bootstrap one-shot, RBAC, expiração/revogação, allowlist de origin, limites de falha por IP e conta, bloqueio temporário de escritas por variável de ambiente, cifragem/versionamento de chaves e triggers financeiros. Só declare validados se o run do commit incluir `backend` verde. Não implementados: MFA, defesa distribuída além das cotas D1 por IP/conta, custódia real de chaves e revisão externa. Não habilitar dados produtivos com base apenas em testes sintéticos.
 
 A proposta Worker-managed AES-GCM facilita consultas e operação API, mas reduz confidencialidade frente ao cofre ponta a ponta: operadores com controle dos Worker secrets podem abrir os campos. A decisão é do proprietário, após revisão e plano de recuperação; nenhuma troca de modelo criptográfico nem importação real é autorizada por este arquivo.

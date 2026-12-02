@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { Miniflare } from 'miniflare';
-import { bootstrapOwner, loginWithChallenge } from './auth-client.js';
+import { bootstrapOwner, loginWithPassword } from './auth-client.js';
 
 const schema=await readFile(new URL('./schema.sql',import.meta.url),'utf8');
 function splitSQL(sql){
@@ -29,7 +29,7 @@ try{
   const badOrigin=await mf.dispatchFetch(`${base}/api/auth/challenge`,{method:'POST',headers:{Origin:'https://evil.invalid','Content-Type':'application/json'},body:JSON.stringify({username:'none'})});assert.equal(badOrigin.status,403);
   const unauthorized=await mf.dispatchFetch(`${base}/api/students`);assert.equal(unauthorized.status,401);
   const boot=await bootstrapOwner(base,'runtime-owner','runtime-passphrase-synthetic-2026',env.AUTH_BOOTSTRAP_SECRET);assert.ok(boot.adminId);
-  const auth=await loginWithChallenge(base,'runtime-owner','runtime-passphrase-synthetic-2026');assert.ok(auth.token);
+  const auth=await loginWithPassword(base,'runtime-owner','runtime-passphrase-synthetic-2026');assert.ok(auth.token);
   const headers={Origin:env.ALLOWED_ORIGIN,Authorization:`Bearer ${auth.token}`,'Content-Type':'application/json'};
   const studentRes=await mf.dispatchFetch(`${base}/api/students`,{method:'POST',headers,body:JSON.stringify({data:{name:'RUNTIME-SYNTHETIC',phone:'00000000'}})});assert.equal(studentRes.status,201);const student=await studentRes.json();
   const list=await mf.dispatchFetch(`${base}/api/students?status=active`,{headers});assert.equal((await list.json()).items.length,1);

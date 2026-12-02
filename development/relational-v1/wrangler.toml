@@ -13,6 +13,7 @@ migrations_dir = "migrations"
 
 [vars]
 ALLOWED_ORIGIN = "http://localhost:8788"
+WRITES_PAUSED = "false"
 
 # APP_DATA_KEY, RATE_LIMIT_PEPPER, AUTH_BOOTSTRAP_SECRET must be supplied locally
 # via ignored .dev.vars or Wrangler secrets. Never put them in this repository.
