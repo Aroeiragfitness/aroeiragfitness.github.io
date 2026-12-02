@@ -179,7 +179,8 @@ async function route(req, env) {
       try{
         const material=await crypto.subtle.importKey('raw',encoder.encode(password),'PBKDF2',false,['deriveBits']);
         const derived=new Uint8Array(await crypto.subtle.deriveBits({name:'PBKDF2',salt:unb64(admin.password_salt),iterations:KDF_ITERATIONS,hash:'SHA-256'},material,256));
-        valid=eq(b64(derived),admin.password_hash);
+        const storedVerifier=unb64(admin.password_hash);
+        valid=storedVerifier.length===32&&eq(b64(derived),b64(storedVerifier));
       }catch{valid=false}
     }
     if(!valid)return json({error:'INVALID_CREDENTIALS'},401,origin,env);
