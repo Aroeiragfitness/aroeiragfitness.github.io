@@ -123,7 +123,7 @@ async function route(req, env) {
   if (req.method === 'GET' && path === '/api/health') return json({ ok: true, service: 'aroeira-relational-isolated', schema: 1 }, 200, origin, env);
   // Server-side migration freeze: reject all business mutations before route handlers run.
   // Login remains available so the owner can inspect the read-only system during the window.
-  if (env.WRITES_PAUSED === 'true' && !['GET','HEAD','OPTIONS'].includes(req.method) && !['/api/auth/login','/api/migrations/import'].includes(path)) {
+  if (env.WRITES_PAUSED === 'true' && !['GET','HEAD','OPTIONS'].includes(req.method) && !['/api/auth/salt','/api/auth/login','/api/migrations/import'].includes(path)) {
     return json({ error: 'WRITES_PAUSED' }, 503, origin, env);
   }
 
@@ -150,69 +150,56 @@ async function route(req, env) {
     return json({ ok: true, adminId: id }, 201, origin, env);
   }
 
-  // Conventional password authentication over HTTPS. The password is sent only
-  // inside the TLS-protected request; the Worker verifies it against the existing
-  // PBKDF2-SHA256 verifier and never logs or persists plaintext credentials.
+  // PBKDF2 is run by the browser using the standard Web Crypto API; Cloudflare
+  // Workers reject iteration counts above their native limit. The verifier is sent
+  // only over TLS and compared to the stored salted verifier; no challenge transcript.
   if (req.method === 'POST' && path === '/api/auth/challenge') return json({ error: 'NOT_FOUND' }, 404, origin, env);
+  if (req.method === 'POST' && path === '/api/auth/salt') {
+    const body=await bodyJson(req),username=String(body.username||'').trim().slice(0,120);
+    if(!username)return json({error:'INVALID_REQUEST'},400,origin,env);
+    const admin=await env.DB.prepare('SELECT password_salt,password_iterations FROM admins WHERE username=?1 AND active=1').bind(username).first();
+    const initializing=!(await env.DB.prepare('SELECT id FROM admins LIMIT 1').first())&&!!env.LEGACY_ADMIN_HASH&&!!env.LEGACY_ADMIN_SALT;
+    return json({salt:admin?.password_salt||b64(crypto.getRandomValues(new Uint8Array(16))),iterations:admin?.password_iterations||KDF_ITERATIONS,legacyLogin:initializing},200,origin,env);
+  }
   if (req.method === 'POST' && path === '/api/auth/login') {
-    const body = await bodyJson(req), username = String(body.username || '').trim().slice(0, 120), password = body.password;
-    if (!username || typeof password !== 'string' || password.length > 1024) return json({ error: 'INVALID_CREDENTIALS' }, 401, origin, env);
+    const body=await bodyJson(req),username=String(body.username||'').trim().slice(0,120),password=body.password;
+    const suppliedSalt=unb64(body.salt||''),suppliedVerifier=unb64(body.passwordVerifier||''),iterations=Number(body.iterations);
+    if(!username||suppliedSalt.length!==16||suppliedVerifier.length!==32||iterations!==KDF_ITERATIONS||(password!==undefined&&(typeof password!=='string'||password.length>1024)))return json({error:'INVALID_CREDENTIALS'},401,origin,env);
     if(!env.RATE_LIMIT_PEPPER||unb64(env.RATE_LIMIT_PEPPER).length<32)return json({error:'AUTH_NOT_CONFIGURED'},503,origin,env);
-    const ip = req.headers.get('CF-Connecting-IP') || 'unknown';
-    const ipHash = b64(await digest(`${env.RATE_LIMIT_PEPPER}:ip:${ip}`));
-    const accountHash = b64(await digest(`${env.RATE_LIMIT_PEPPER}:account:${username.toLowerCase()}`));
-    const now=Date.now(), resetAt=new Date(now+15*60_000).toISOString();
+    const ip=req.headers.get('CF-Connecting-IP')||'unknown',ipHash=b64(await digest(`${env.RATE_LIMIT_PEPPER}:ip:${ip}`)),accountHash=b64(await digest(`${env.RATE_LIMIT_PEPPER}:account:${username.toLowerCase()}`));
+    const now=Date.now(),resetAt=new Date(now+15*60_000).toISOString();
     const upsert=`INSERT INTO auth_rate_limits(ip_hash,attempts,reset_at) VALUES(?1,1,?2)
       ON CONFLICT(ip_hash) DO UPDATE SET attempts=CASE WHEN auth_rate_limits.reset_at<=?3 THEN 1 ELSE auth_rate_limits.attempts+1 END,
       reset_at=CASE WHEN auth_rate_limits.reset_at<=?3 THEN ?2 ELSE auth_rate_limits.reset_at END`;
-    // D1 batch serializes both counters so failed guesses are bounded per IP and
-    // normalized account even when an attacker spreads requests over many IPs.
-    await env.DB.batch([
-      env.DB.prepare(upsert).bind(ipHash,resetAt,nowIso()),
-      env.DB.prepare(upsert).bind(accountHash,resetAt,nowIso())
-    ]);
+    await env.DB.batch([env.DB.prepare(upsert).bind(ipHash,resetAt,nowIso()),env.DB.prepare(upsert).bind(accountHash,resetAt,nowIso())]);
     const limits=await env.DB.prepare('SELECT ip_hash,attempts,reset_at FROM auth_rate_limits WHERE ip_hash IN (?1,?2)').bind(ipHash,accountHash).all();
     if(limits.results.some(x=>Date.parse(x.reset_at)>now&&Number(x.attempts)>8))return json({error:'RATE_LIMITED'},429,origin,env);
-    let admin=await env.DB.prepare('SELECT * FROM admins WHERE username=?1 AND active=1').bind(username).first();
-    const verifyPbkdf2=async row=>{
-      if(!row||Number(row.password_iterations)!==KDF_ITERATIONS||row.password_algorithm!=='PBKDF2-SHA256')return false;
-      try{
-        const material=await crypto.subtle.importKey('raw',encoder.encode(password),'PBKDF2',false,['deriveBits']);
-        const derived=new Uint8Array(await crypto.subtle.deriveBits({name:'PBKDF2',salt:unb64(row.password_salt),iterations:KDF_ITERATIONS,hash:'SHA-256'},material,256));
-        const storedVerifier=unb64(row.password_hash);
-        return storedVerifier.length===32&&eq(b64(derived),b64(storedVerifier));
-      }catch{return false}
-    };
-    let valid=await verifyPbkdf2(admin);
-    // One-time migration of the existing owner's login verifier: the old system
-    // stores SHA-256(salt:password). Compare it only in memory, then persist a
-    // fresh salted PBKDF2 verifier and remove the legacy Worker secrets afterward.
-    if(!admin&&env.LEGACY_ADMIN_SALT&&env.LEGACY_ADMIN_HASH&&username.toLowerCase()===(env.LEGACY_ADMIN_USERNAME||'admin').toLowerCase()){
-      const legacyDigest=b64(await digest(`${env.LEGACY_ADMIN_SALT}:${password}`));
+    let admin=await env.DB.prepare('SELECT * FROM admins WHERE username=?1 AND active=1').bind(username).first(),valid=false;
+    if(admin&&admin.password_algorithm==='PBKDF2-SHA256'&&Number(admin.password_iterations)===KDF_ITERATIONS){
+      const expectedSalt=b64(unb64(admin.password_salt));valid=eq(expectedSalt,b64(suppliedSalt))&&eq(b64(unb64(admin.password_hash)),b64(suppliedVerifier));
+    }
+    // One-time upgrade from the previous system. Its fast legacy verifier is
+    // checked only in memory; the browser-provided 600k PBKDF2 verifier is stored.
+    if(!admin&&typeof password==='string'&&env.LEGACY_ADMIN_SALT&&env.LEGACY_ADMIN_HASH&&username.toLowerCase()===(env.LEGACY_ADMIN_USERNAME||'admin').toLowerCase()){
+      const legacyDigest=Array.from(await digest(`${env.LEGACY_ADMIN_SALT}:${password}`),x=>x.toString(16).padStart(2,'0')).join('');
       const legacyExpected=String(env.LEGACY_ADMIN_HASH||'').trim().toLowerCase();
-      if(eq(Array.from(unb64(legacyDigest),x=>x.toString(16).padStart(2,'0')).join(''),legacyExpected)){
-        const salt=crypto.getRandomValues(new Uint8Array(16)),saltText=b64(salt),material=await crypto.subtle.importKey('raw',encoder.encode(password),'PBKDF2',false,['deriveBits']);
-        const derived=new Uint8Array(await crypto.subtle.deriveBits({name:'PBKDF2',salt,iterations:KDF_ITERATIONS,hash:'SHA-256'},material,256));
-        const id=uuid(),created=nowIso();
+      if(eq(legacyDigest,legacyExpected)){
+        const id=uuid(),created=nowIso(),saltText=b64(suppliedSalt),verifierText=b64(suppliedVerifier);
         await env.DB.prepare(`INSERT INTO admins(id,username,password_salt,password_hash,password_algorithm,password_iterations,role,active,created_at,updated_at)
           SELECT ?1,?2,?3,?4,'PBKDF2-SHA256',?5,'owner',1,?6,?6 WHERE NOT EXISTS(SELECT 1 FROM admins)`)
-          .bind(id,username.trim(),saltText,b64(derived),KDF_ITERATIONS,created).run();
+          .bind(id,username.trim(),saltText,verifierText,KDF_ITERATIONS,created).run();
         admin=await env.DB.prepare('SELECT * FROM admins WHERE username=?1 AND active=1').bind(username).first();
-        if(admin)await env.DB.prepare(`INSERT INTO admin_bootstrap_state(id,admin_id,initialized_at)
-          VALUES(1,?1,?2) ON CONFLICT(id) DO NOTHING`).bind(admin.id,created).run();
-        valid=await verifyPbkdf2(admin);
+        if(admin)await env.DB.prepare(`INSERT INTO admin_bootstrap_state(id,admin_id,initialized_at) VALUES(1,?1,?2) ON CONFLICT(id) DO NOTHING`).bind(admin.id,created).run();
+        valid=!!admin&&eq(b64(unb64(admin.password_hash)),b64(suppliedVerifier));
       }
     }
     if(!valid)return json({error:'INVALID_CREDENTIALS'},401,origin,env);
-    await env.DB.batch([
-      env.DB.prepare('DELETE FROM auth_rate_limits WHERE ip_hash=?1').bind(ipHash),
-      env.DB.prepare('DELETE FROM auth_rate_limits WHERE ip_hash=?1').bind(accountHash)
-    ]);
-    const token = b64(crypto.getRandomValues(new Uint8Array(32))), tokenHash = b64(await digest(token)), sid = uuid(), time = Date.now();
+    await env.DB.batch([env.DB.prepare('DELETE FROM auth_rate_limits WHERE ip_hash=?1').bind(ipHash),env.DB.prepare('DELETE FROM auth_rate_limits WHERE ip_hash=?1').bind(accountHash)]);
+    const token=b64(crypto.getRandomValues(new Uint8Array(32))),tokenHash=b64(await digest(token)),sid=uuid(),time=Date.now();
     await env.DB.prepare('DELETE FROM admin_sessions WHERE expires_at<?1 OR revoked_at<?2').bind(nowIso(),new Date(time-30*24*60*60_000).toISOString()).run();
     await env.DB.prepare('INSERT INTO admin_sessions(id,admin_id,token_hash,created_at,expires_at,last_seen_at) VALUES(?1,?2,?3,?4,?5,?4)')
-      .bind(sid, admin.id, tokenHash, nowIso(), new Date(time + 8 * 60 * 60_000).toISOString()).run();
-    return json({ token, expiresIn: 28800, user: { id: admin.id, username: admin.username, role: admin.role } }, 200, origin, env);
+      .bind(sid,admin.id,tokenHash,nowIso(),new Date(time+8*60*60_000).toISOString()).run();
+    return json({token,expiresIn:28800,user:{id:admin.id,username:admin.username,role:admin.role}},200,origin,env);
   }
   if (req.method === 'POST' && path === '/api/auth/logout') {
     const actor = await session(req, env);
